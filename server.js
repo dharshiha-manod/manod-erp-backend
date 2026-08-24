@@ -60,7 +60,10 @@ const reportsRoutes = require('./routes/reports'); // ← REPORTS MODULE (NEW)
 const accountingRoutes = require('./routes/accounting'); // ← ACCOUNTING MODULE (NEW)
 const industryRoutes = require('./routes/industries'); // ← INDUSTRY WORKSPACE MODULE (NEW)
 const requireIndustry = require('./middleware/industry'); // ← INDUSTRY ISOLATION (NEW)
+const carbonRoutes = require('./routes/carbon'); // ← CARBON FOOTPRINT MODULE (NEW)
+const carbonIotRoutes = require('./routes/carbonIot'); // ← CARBON FOOTPRINT IoT INGEST (public, device-token auth)
 require('./services/industryService').ensureIndustrySchema(); // boot-time self-migration
+// carbonService's schema self-migrates lazily on first request — not exported as ensureCarbonSchema, no boot-time call needed.
 
 app.use('/api/auth',                    authRoutes);
 app.use('/api/users',                   userRoutes);
@@ -72,6 +75,8 @@ app.use('/api/products',                requireIndustry, productRoutes);       /
 app.use('/api/stock-transfers',         requireIndustry, stockTransferRoutes); // ← STOCK TRANSFER MODULE (now industry-scoped)
 app.use('/api/stock-adjustments',       requireIndustry, stockAdjustmentRoutes); // ← STOCK ADJUSTMENT (now industry-scoped)
 app.use('/api/manufacturing',           requireIndustry, manufacturingRoutes);
+app.use('/api/carbon/iot',              carbonIotRoutes); // ← must come BEFORE /api/carbon (no requireIndustry)
+app.use('/api/carbon',                  requireIndustry, carbonRoutes); // ← CARBON FOOTPRINT MODULE (NEW)
 app.use('/api/expenses',                requireIndustry, expenseRoutes); // ← EXPENSES MODULE (now industry-scoped)
 app.use('/api/purchases',               requireIndustry, purchaseRoutes);
 app.use('/api/purchase-returns',        requireIndustry, purchaseReturnRoutes);
@@ -90,6 +95,7 @@ app.use('/api/audit-logs', require('./routes/auditLogs'));
 app.use('/api/reports', requireIndustry, reportsRoutes); // ← REPORTS MODULE (now industry-scoped)
 app.use('/api/accounting', accountingRoutes); // ← ACCOUNTING MODULE (NEW)  
 app.use('/api/product-selling-prices', require('./routes/productSellingPrices'));
+// (Carbon routes already mounted above next to Manufacturing/Stock Adjustments — no remount needed.)
 // ── HEALTH CHECK ─────────────────────────────────────────────
 startSalesTargetsSyncJob(); // ← begins background recalculation of Sales Target achievements (read-only against sales_invoices)
 

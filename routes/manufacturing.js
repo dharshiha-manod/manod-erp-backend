@@ -38,6 +38,13 @@ router.post("/bom",       authenticateToken, (req, res) => send(res, svc.createB
 router.put("/bom/:id",    authenticateToken, (req, res) => send(res, svc.updateBOM(req.industryId, req.params.id, req.body)));
 router.delete("/bom/:id", authenticateToken, (req, res) => send(res, svc.deleteBOM(req.industryId, req.params.id)));
 
+// Size-wise fabric consumption (per size: how much fabric to cut one unit)
+// + cutting efficiency, and the "expected quantity" calculator:
+//   Available Fabric ÷ Consumption per Size × Cutting Efficiency = Expected Qty
+router.get("/bom/:id/sizes",  authenticateToken, (req, res) => send(res, svc.fetchBomSizes(req.params.id, req.industryId)));
+router.put("/bom/:id/sizes",  authenticateToken, (req, res) => send(res, svc.saveBomSizes(req.industryId, req.params.id, req.body)));
+router.post("/bom/:id/calculate", authenticateToken, (req, res) => send(res, svc.calculateExpectedQuantity(req.industryId, req.params.id, req.body)));
+
 // ══════════════════════════════════════════════════════════════════
 // WORK ORDERS
 // ══════════════════════════════════════════════════════════════════

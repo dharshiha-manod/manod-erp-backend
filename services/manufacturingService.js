@@ -26,7 +26,24 @@ const notificationEngine = require('./notificationEngine');
 // are short on stock (see createPurchaseOrderFromShortfall below).
 const purchaseService = require('./purchaseService');
 const stockLocationService = require('./stockLocationService');
-
+let bomSizeSchemaReady = false;
+const ensureBomSizeSchema = async () => {
+  if (bomSizeSchemaReady) return;
+  await pool.query(`ALTER TABLE mfg_bom ADD COLUMN IF NOT EXISTS cutting_efficiency NUMERIC(5,2) DEFAULT 92`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS mfg_bom_sizes (
+      id                    SERIAL PRIMARY KEY,
+      bom_id                INTEGER NOT NULL REFERENCES mfg_bom(id) ON DELETE CASCADE,
+      industry_id           INTEGER NOT NULL,
+      size                  VARCHAR(30) NOT NULL,
+      consumption_per_unit  NUMERIC(14,4) NOT NULL DEFAULT 0,
+      created_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_mfg_bom_sizes_bom ON mfg_bom_sizes(bom_id);`);
+  bomSizeSchemaReady = true;
+};
 // ─────────────────────────────────────────────────────────────
 // Shared helpers
 // ─────────────────────────────────────────────────────────────
@@ -300,22 +317,131 @@ const deletePlan = async (industryId, id) => {
 // ═══════════════════════════════════════════════════════════════════
 // NEW
 const fetchBOMs = async (industryId) => {
+  await ensureBomSizeSchema();
   const boms  = await pool.query('SELECT * FROM mfg_bom WHERE industry_id=$1 ORDER BY created_at DESC', [industryId]);
   const items = await pool.query(
     'SELECT bi.* FROM mfg_bom_items bi JOIN mfg_bom b ON b.id = bi.bom_id WHERE b.industry_id=$1 ORDER BY bi.id ASC',
     [industryId]
   );
+  const sizes = await pool.query(
+    'SELECT s.* FROM mfg_bom_sizes s JOIN mfg_bom b ON b.id = s.bom_id WHERE b.industry_id=$1 ORDER BY s.id ASC',
+    [industryId]
+  );
   return boms.rows.map(b => ({
     ...b,
     ingredients: items.rows.filter(i => i.bom_id === b.id),
+    sizes: sizes.rows.filter(s => s.bom_id === b.id),
   }));
 };
 
 const fetchBOMById = async (id, industryId) => {
+  await ensureBomSizeSchema();
   const b = await pool.query('SELECT * FROM mfg_bom WHERE id=$1 AND industry_id=$2', [id, industryId]);
   if (!b.rows[0]) return null;
   const items = await pool.query('SELECT * FROM mfg_bom_items WHERE bom_id=$1 ORDER BY id ASC', [id]);
-  return { ...b.rows[0], ingredients: items.rows };
+  const sizes = await pool.query('SELECT * FROM mfg_bom_sizes WHERE bom_id=$1 ORDER BY id ASC', [id]);
+  return { ...b.rows[0], ingredients: items.rows, sizes: sizes.rows };
+};
+
+// ─────────────────────────────────────────────────────────────
+// SIZE-WISE FABRIC CONSUMPTION (per BOM)
+// Each row = how much fabric (in the BOM's base unit, e.g. metres/kg)
+// it takes to cut ONE finished unit of a given size (S/M/L/XL...).
+// cutting_efficiency lives on mfg_bom itself (defaults to 92%) since
+// it's a property of the cutting process for that BOM, not per-size.
+// ─────────────────────────────────────────────────────────────
+const _saveBomSizes = async (client, bomId, sizes = [], industryId) => {
+  await client.query('DELETE FROM mfg_bom_sizes WHERE bom_id=$1', [bomId]);
+  for (const s of sizes) {
+    if (!s.size?.trim()) continue;
+    if (s.consumption_per_unit === undefined || s.consumption_per_unit === null || s.consumption_per_unit < 0) {
+      throw new Error(`Consumption per unit is required for size "${s.size}"`);
+    }
+    await client.query(
+      `INSERT INTO mfg_bom_sizes (bom_id, industry_id, size, consumption_per_unit, created_at)
+       VALUES ($1,$2,$3,$4,NOW())`,
+      [bomId, industryId, s.size.trim(), s.consumption_per_unit]
+    );
+  }
+};
+
+const fetchBomSizes = async (bomId, industryId) => {
+  await ensureBomSizeSchema();
+  const bom = await fetchBOMById(bomId, industryId);
+  if (!bom) throw new Error('BOM not found');
+  return { cutting_efficiency: bom.cutting_efficiency, sizes: bom.sizes };
+};
+
+// Replaces the full size list + (optionally) the cutting efficiency for a BOM.
+const saveBomSizes = async (industryId, bomId, data) => {
+  await ensureBomSizeSchema();
+  const { sizes = [], cutting_efficiency } = data;
+  const existing = await fetchBOMById(bomId, industryId);
+  if (!existing) throw new Error('BOM not found');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (cutting_efficiency !== undefined && cutting_efficiency !== null) {
+      if (cutting_efficiency <= 0 || cutting_efficiency > 100) {
+        throw new Error('Cutting efficiency must be between 0 and 100');
+      }
+      await client.query('UPDATE mfg_bom SET cutting_efficiency=$1, updated_at=NOW() WHERE id=$2 AND industry_id=$3',
+        [cutting_efficiency, bomId, industryId]);
+    }
+    await _saveBomSizes(client, bomId, sizes, industryId);
+    await client.query('COMMIT');
+    logActivity({ module: 'Manufacturing', action: `Updated size-wise fabric consumption for BOM #${bomId}` });
+    return fetchBOMById(bomId, industryId);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+// Core formula:
+//   Expected Qty (per size) = floor( Available Fabric ÷ Consumption per Size × Cutting Efficiency )
+// available_fabric is in the same unit as consumption_per_unit (e.g. metres or kg).
+// If `size` is passed, returns just that size; otherwise computes for every
+// size configured on the BOM (useful for "how many of each size can I cut
+// from this fabric lot" screens).
+const calculateExpectedQuantity = async (industryId, bomId, data) => {
+  await ensureBomSizeSchema();
+  const { available_fabric, size } = data;
+  if (available_fabric === undefined || available_fabric === null || available_fabric < 0) {
+    throw new Error('Available fabric quantity is required');
+  }
+  const bom = await fetchBOMById(bomId, industryId);
+  if (!bom) throw new Error('BOM not found');
+
+  const efficiency = Number(bom.cutting_efficiency ?? 92) / 100;
+  const targetSizes = size
+    ? bom.sizes.filter(s => s.size === size)
+    : bom.sizes;
+
+  if (size && targetSizes.length === 0) {
+    throw new Error(`No fabric-consumption figure configured for size "${size}" on this BOM`);
+  }
+
+  const results = targetSizes.map(s => {
+    const consumption = Number(s.consumption_per_unit);
+    const rawQty = consumption > 0 ? (available_fabric / consumption) * efficiency : 0;
+    return {
+      size: s.size,
+      consumption_per_unit: consumption,
+      expected_quantity: Math.floor(rawQty),
+    };
+  });
+
+  return {
+    bom_id: Number(bomId),
+    available_fabric,
+    cutting_efficiency: Number(bom.cutting_efficiency ?? 92),
+    unit: bom.unit,
+    results,
+  };
 };
 
 const _saveBomIngredients = async (client, bomId, ingredients = [], industryId) => {
@@ -334,9 +460,13 @@ const _saveBomIngredients = async (client, bomId, ingredients = [], industryId) 
   }
 };
 const createBOM = async (industryId, data) => {
-  const { product_id, product_name, product_code, quantity, unit, version, status, notes, ingredients } = data;
+  await ensureBomSizeSchema();
+  const { product_id, product_name, product_code, quantity, unit, version, status, notes, ingredients, sizes, cutting_efficiency } = data;
   if (!product_name?.trim()) throw new Error('Finished product is required');
   if (!quantity || quantity <= 0) throw new Error('Base quantity must be greater than 0');
+  if (cutting_efficiency !== undefined && cutting_efficiency !== null && (cutting_efficiency <= 0 || cutting_efficiency > 100)) {
+    throw new Error('Cutting efficiency must be between 0 and 100');
+  }
 
   const client = await pool.connect();
   try {
@@ -348,11 +478,12 @@ const createBOM = async (industryId, data) => {
     }
 
     const bom = await client.query(
-      `INSERT INTO mfg_bom (industry_id, product_id, product_name, product_code, quantity, unit, version, status, notes, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW()) RETURNING *`,
-      [industryId, product_id || null, product_name, product_code || null, quantity, unit || 'pcs', version || '1.0', status || 'active', notes || null]
+      `INSERT INTO mfg_bom (industry_id, product_id, product_name, product_code, quantity, unit, version, status, notes, cutting_efficiency, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW()) RETURNING *`,
+      [industryId, product_id || null, product_name, product_code || null, quantity, unit || 'pcs', version || '1.0', status || 'active', notes || null, cutting_efficiency || 92]
     );
     await _saveBomIngredients(client, bom.rows[0].id, ingredients, industryId);
+    if (sizes !== undefined) await _saveBomSizes(client, bom.rows[0].id, sizes, industryId);
     await client.query('COMMIT');
     logActivity({ module: 'Manufacturing', action: `Created BOM for ${product_name}`, detail: `Code: ${product_code || ''}` });
     return fetchBOMById(bom.rows[0].id, industryId);
@@ -365,9 +496,13 @@ const createBOM = async (industryId, data) => {
 };
 
 const updateBOM = async (industryId, id, data) => {
-  const { product_id, product_name, product_code, quantity, unit, version, status, notes, ingredients } = data;
+  await ensureBomSizeSchema();
+  const { product_id, product_name, product_code, quantity, unit, version, status, notes, ingredients, sizes, cutting_efficiency } = data;
   const existing = await fetchBOMById(id, industryId);
   if (!existing) throw new Error('BOM not found');
+  if (cutting_efficiency !== undefined && cutting_efficiency !== null && (cutting_efficiency <= 0 || cutting_efficiency > 100)) {
+    throw new Error('Cutting efficiency must be between 0 and 100');
+  }
 
   const client = await pool.connect();
   try {
@@ -380,10 +515,11 @@ const updateBOM = async (industryId, id, data) => {
 
     await client.query(
       `UPDATE mfg_bom SET product_id=$1, product_name=$2, product_code=$3, quantity=$4, unit=$5,
-       version=$6, status=$7, notes=$8, updated_at=NOW() WHERE id=$9 AND industry_id=$10`,
-      [product_id || null, product_name, product_code, quantity, unit, version, status, notes, id, industryId]
+       version=$6, status=$7, notes=$8, cutting_efficiency=COALESCE($9, cutting_efficiency), updated_at=NOW() WHERE id=$10 AND industry_id=$11`,
+      [product_id || null, product_name, product_code, quantity, unit, version, status, notes, cutting_efficiency, id, industryId]
     );
     if (ingredients !== undefined) await _saveBomIngredients(client, id, ingredients, industryId);
+    if (sizes !== undefined) await _saveBomSizes(client, id, sizes, industryId);
     await client.query('COMMIT');
     logActivity({ module: 'Manufacturing', action: `Updated BOM for ${product_name}`, detail: `Code: ${product_code || ''}` });
     return fetchBOMById(id, industryId);
@@ -1714,6 +1850,8 @@ module.exports = {
   fetchPlans, createPlan, updatePlan, deletePlan,
   // BOM
   fetchBOMs, fetchBOMById, createBOM, updateBOM, deleteBOM,
+  // Size-wise fabric consumption / cutting-efficiency calculator
+  fetchBomSizes, saveBomSizes, calculateExpectedQuantity,
 // Work Orders
   fetchWorkOrders, createWorkOrder, updateWorkOrder, deleteWorkOrder, fetchWorkOrderById,
   startProductionRun, finishProductionRun,
