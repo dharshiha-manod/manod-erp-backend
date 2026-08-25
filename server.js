@@ -12,8 +12,20 @@ require('dotenv').config();
 const app = express();
 
 // ── MIDDLEWARE ────────────────────────────────────────────────
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:5174',
+  process.env.FRONTEND_URL // your Amplify URL, e.g. https://main.d1c1wq7uxcp1q6.amplifyapp.com
+].filter(Boolean);
+
 app.use(cors({
-  origin:         process.env.FRONTEND_URL || 'http://localhost:5173',
+  origin: function (origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS: ' + origin));
+    }
+  },
   credentials:    true,
   methods:        ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Industry-Id']
