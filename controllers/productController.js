@@ -328,13 +328,15 @@ const getAllProducts = async (req, res) => {
     const {
       page = 1, limit = 25,
       search = '', status = '',
-      category_id = '', brand_id = ''
+      category_id = '', brand_id = '',
+      location_id = ''
     } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
     const { products, total } = await fetchAllProducts(req.industryId, {
       search, status, category_id, brand_id,
-      limit: parseInt(limit), offset
+      limit: parseInt(limit), offset,
+      location_id: location_id || null
     });
 
     res.status(200).json({

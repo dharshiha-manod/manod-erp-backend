@@ -16,6 +16,11 @@ const resolveLocationId = async (client, industryId, nameOrId) => {
     if (typeof nameOrId === 'number' || /^\d+$/.test(String(nameOrId))) {
       return parseInt(nameOrId, 10);
     }
+    // Name lookups are ALWAYS scoped to industry_id — a same-named
+    // location belonging to a different industry must never match here,
+    // even as a fallback. If nothing is found for this industry, fall
+    // through to the industry's default location instead of leaking
+    // across industries.
     const { rows } = industryId
       ? await client.query(
           `SELECT id FROM business_locations WHERE location_name=$1 AND industry_id=$2 LIMIT 1`,
@@ -23,12 +28,6 @@ const resolveLocationId = async (client, industryId, nameOrId) => {
         )
       : { rows: [] };
     if (rows[0]) return rows[0].id;
-
-    const byName = await client.query(
-      `SELECT id FROM business_locations WHERE location_name=$1 LIMIT 1`,
-      [nameOrId]
-    );
-    if (byName.rows[0]) return byName.rows[0].id;
   }
   return getDefaultLocationId(client, industryId);
 };
@@ -84,13 +83,24 @@ const stockAtLocation = async (client, productId, locationId) => {
   return r.rows[0] ? parseFloat(r.rows[0].quantity) : 0;
 };
 
-const stockByAllLocations = async (client, productId) => {
+const stockByAllLocations = async (client, productId, industryId = null) => {
+  // industryId is optional for backward compatibility with any other
+  // caller, but every current caller passes it (see fetchStockByLocation)
+  // to prevent the exact leak this comment is here to explain: without it,
+  // a stock row that got attached to a location from a DIFFERENT industry
+  // (legacy data, or a location that was later reassigned/renamed) would
+  // silently show up here even though Settings → Business Locations and
+  // every location dropdown correctly never lists it for this industry.
+  const where = industryId
+    ? 'WHERE psl.product_id=$1 AND bl.industry_id=$2'
+    : 'WHERE psl.product_id=$1';
+  const params = industryId ? [productId, industryId] : [productId];
   const r = await client.query(
     `SELECT bl.id AS location_id, bl.location_name, psl.quantity
      FROM product_stock_by_location psl
      JOIN business_locations bl ON bl.id = psl.location_id
-     WHERE psl.product_id=$1 ORDER BY bl.location_name`,
-    [productId]
+     ${where} ORDER BY bl.location_name`,
+    params
   );
   return r.rows;
 };

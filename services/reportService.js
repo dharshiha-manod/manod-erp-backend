@@ -1850,7 +1850,14 @@ const getSalesByCategoryReport = async (industryId, filters = {}) => {
 const getLocationWiseStockReport = async (industryId, filters = {}) => {
   const { location_id = '', product_id = '', page = 1, limit = 25 } = filters;
 
-  const where = ['p.industry_id = $1'];
+  // bl (business_locations) must ALSO be scoped to industryId, not just the
+  // product — otherwise a stock row that got attached to a location
+  // belonging to a DIFFERENT industry (e.g. legacy data, or a past bug where
+  // a write fell through to the industry-agnostic default location) leaks
+  // into this industry's report, showing a "location" that Settings →
+  // Business Locations and every location dropdown correctly never lists
+  // for this industry, since those ARE properly scoped.
+  const where = ['p.industry_id = $1', 'bl.industry_id = $1'];
   const params = [industryId];
 
   if (location_id) {

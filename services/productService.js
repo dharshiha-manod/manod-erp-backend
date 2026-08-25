@@ -558,7 +558,8 @@ const deleteCategory = async (industryId, id, userId, userName) => {
 const fetchAllProducts = async (industryId, filters = {}) => {
   const {
     search = '', status = '', category_id = '',
-    brand_id = '', limit = 25, offset = 0
+    brand_id = '', limit = 25, offset = 0,
+    location_id = null
   } = filters;
 
   const params = [industryId];
@@ -591,6 +592,18 @@ const fetchAllProducts = async (industryId, filters = {}) => {
   const total = parseInt(countResult.rows[0].count);
 
   const dataParams = [...params];
+  // location_id is scoped to this same query's param list so the LEFT JOIN
+  // below can reference it positionally — added BEFORE limit/offset so it
+  // gets a stable index regardless of how many WHERE filters were applied.
+  let locationJoin = '';
+  let locationSelect = 'NULL::numeric AS location_stock';
+  if (location_id) {
+    dataParams.push(parseInt(location_id, 10));
+    const locIdx = dataParams.length;
+    locationJoin = `LEFT JOIN product_stock_by_location psl
+       ON psl.product_id = p.id AND psl.location_id = $${locIdx}`;
+    locationSelect = 'COALESCE(psl.quantity, 0) AS location_stock';
+  }
   dataParams.push(limit);  const limitIdx = dataParams.length;
   dataParams.push(offset); const offsetIdx = dataParams.length;
 
@@ -615,13 +628,15 @@ const result = await pool.query(
   p.default_supplier_id, sup.contact_name AS default_supplier_name,
        p.hsn_code,
        p.barcode_value, p.batch_number, p.serial_number, p.custom_fields,
-       p.created_at, p.updated_at
+       p.created_at, p.updated_at,
+       ${locationSelect}
      FROM products p
      LEFT JOIN product_units      pu  ON pu.id = p.unit_id
      LEFT JOIN product_brands     pb  ON pb.id = p.brand_id
      LEFT JOIN product_categories pc  ON pc.id = p.category_id
      LEFT JOIN product_categories sc  ON sc.id = p.sub_category_id
      LEFT JOIN contacts           sup ON sup.id = p.default_supplier_id
+     ${locationJoin}
      ${where}
      ORDER BY p.created_at DESC
      LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
@@ -1216,7 +1231,7 @@ if (openingStockQty > 0) {
 const fetchStockByLocation = async (industryId, productId) => {
   const product = await fetchProductById(industryId, productId);
   if (!product) return null;
-  const rows = await stockLocationService.stockByAllLocations(pool, productId);
+  const rows = await stockLocationService.stockByAllLocations(pool, productId, industryId);
   return rows;
 };
 

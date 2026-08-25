@@ -536,6 +536,12 @@ items.flatMap(it => {
     const isUUID = v => typeof v === "string" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
     const resolved = [];
+    // Resolve the warehouse for this invoice ONCE, scoped to the current
+    // industry — never silently fall back to the industry's default
+    // location just because warehouseId wasn't sent by the client.
+    const resolvedWarehouseId = await stockLocationService.resolveLocationId(
+      client, industryId, warehouseId || warehouse
+    );
     for (const it of items) {
       let pid = it.productId || it.id;
       if (!isUUID(pid)) {
@@ -575,7 +581,6 @@ let prows = [];
       }
 const qty = it.qty || 1;
      const resolvedProductId = prows[0].id; // always the real products.id (integer) resolved above — never the raw UUID from the request
-     const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client, industryId);
       const stockHere = await stockLocationService.stockAtLocation(client, resolvedProductId, resolvedWarehouseId);
       if (qty > stockHere) {
         const extra = await _tryAutoWorkOrder(resolvedProductId, prows[0].name, stockHere, qty);
@@ -584,7 +589,6 @@ const qty = it.qty || 1;
       resolved.push({ pid: resolvedProductId, qty });
     }
 for (const { pid, qty } of resolved) {
-      const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client, industryId);
       await stockLocationService.adjustStockAtLocation(client, pid, resolvedWarehouseId, -qty);
     }
   }
@@ -884,6 +888,7 @@ async function createPOSSale(industryId, data, userId, userName) {
 
     const {
       refNo, date, customer = "Walk-In Customer", customerId = null, location = "Manod HQ",
+      warehouseId = null,
       cashier, paymentMethod = "Cash", paymentStatus = "Paid",
       discount = 0, taxAmt = 0, grandTotal = 0,
       affectsStock = true, notes, items = [],
@@ -926,7 +931,10 @@ async function createPOSSale(industryId, data, userId, userName) {
     }
       // Deduct stock — validate BEFORE deducting
   if (affectsStock) {
-    const locId = await stockLocationService.resolveLocationId(db, industryId, location);
+    // Prefer the explicit warehouseId (exact row) over a name lookup —
+    // same pattern as createInvoice, so POS and regular Sell never
+    // resolve to two different locations for what the operator picked.
+    const locId = await stockLocationService.resolveLocationId(db, industryId, warehouseId || location);
     const resolved = [];
     for (const it of items) {
       const pid = parseInt(it.productId || it.id, 10);
