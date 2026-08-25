@@ -857,7 +857,7 @@ const {
     category, category_id,
     sub_category, sub_category_id,
     variation_template,
-    business_location, alert_qty, manage_stock,
+    business_location, business_location_id, alert_qty, manage_stock,
     description, weight, prep_time,
    tax, selling_price_tax_type, product_type,
     item_type, warranty,
@@ -949,6 +949,89 @@ id,
       industryId
     ]
   );
+
+   // Keep product_stock_by_location in sync when current_stock/opening_stock
+  // is edited directly on the product (e.g. via Update Price / product edit
+  // form). Without this, products.current_stock and the per-location table
+  // drift apart — the product list shows the products.current_stock value,
+  // but sales, the Location-wise Stock Report, and stock checks all read
+  // from product_stock_by_location, so sales fail with "Insufficient stock"
+  // even though the product list shows plenty of stock.
+  if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
+    try {
+      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      await pool.query(
+        `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (product_id, location_id)
+         DO UPDATE SET quantity = $3, updated_at = NOW()`,
+        [id, locId, parseFloat(opening_stock) || 0]
+      );
+    } catch (syncErr) {
+      console.error('[updateProduct] stock-by-location sync warning:', syncErr.message);
+    }
+  }
+
+   // Keep product_stock_by_location in sync when current_stock/opening_stock
+  // is edited directly on the product (e.g. via Update Price / product edit
+  // form). Without this, products.current_stock and the per-location table
+  // drift apart — the product list shows the products.current_stock value,
+  // but sales, the Location-wise Stock Report, and stock checks all read
+  // from product_stock_by_location, so sales fail with "Insufficient stock"
+  // even though the product list shows plenty of stock.
+  if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
+    try {
+      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      await pool.query(
+        `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (product_id, location_id)
+         DO UPDATE SET quantity = $3, updated_at = NOW()`,
+        [id, locId, parseFloat(opening_stock) || 0]
+      );
+    } catch (syncErr) {
+      console.error('[updateProduct] stock-by-location sync warning:', syncErr.message);
+    }
+  }
+
+  // Keep product_stock_by_location in sync when current_stock/opening_stock
+  // is edited directly on the product (e.g. via Update Price / product edit
+  // form). Without this, products.current_stock and the per-location table
+  // drift apart — the product list shows the products.current_stock value,
+  // but sales, the Location-wise Stock Report, and stock checks all read
+  // from product_stock_by_location, so sales fail with "Insufficient stock"
+  // even though the product list shows plenty of stock.
+  if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
+    try {
+      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      await pool.query(
+        `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (product_id, location_id)
+         DO UPDATE SET quantity = $3, updated_at = NOW()`,
+        [id, locId, parseFloat(opening_stock) || 0]
+      );
+    } catch (syncErr) {
+      console.error('[updateProduct] stock-by-location sync warning:', syncErr.message);
+    }
+  }
+
+    if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
+    try {
+      const locId = await stockLocationService.resolveLocationId(
+        pool, industryId, business_location_id ?? business_location
+      );
+      await pool.query(
+        `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (product_id, location_id)
+         DO UPDATE SET quantity = $3, updated_at = NOW()`,
+        [id, locId, parseFloat(opening_stock) || 0]
+      );
+    } catch (syncErr) {
+      console.error('[updateProduct] stock-by-location sync warning:', syncErr.message);
+    }
+  }
 
   const updated = await fetchProductById(industryId, result.rows[0].id);
 

@@ -441,6 +441,14 @@ const {
     try {
     await client.query('BEGIN');
     const qc = (text, params) => client.query(text, params);
+ // agent_id is an integer column, but the frontend may send a UUID
+ // (or any non-numeric string) here — only pass it through when it's
+ // actually a valid integer, otherwise store null instead of throwing
+ // "invalid input syntax for type integer".
+ const resolvedAgentId = (agentId !== undefined && agentId !== null && agentId !== '' && /^\d+$/.test(String(agentId)))
+   ? parseInt(agentId, 10)
+   : null;
+
  const { rows } = await qc(
    `INSERT INTO sales_invoices
         (invoice_no, invoice_date, due_date, doc_type, doc_status,
@@ -454,7 +462,7 @@ const {
       RETURNING *`,
       [invoiceNo, invoiceDate || new Date(), dueDate, docType, docStatus,
       customer, customerId, customerType, warehouse, salesperson,
-      salespersonEmployeeId, salespersonSource, agentId || null,
+      salespersonEmployeeId, salespersonSource, resolvedAgentId,
       paymentMethod, paymentTerms, paymentStatus, finalPaidAmount,
       subtotal, itemDiscountAmt, globalDiscount,
       taxAmt, shippingAmt, grandTotal,
@@ -474,6 +482,12 @@ items.flatMap(it => {
         const tax = (it.tax === null || it.tax === undefined || it.tax === '') ? 18 : it.tax;
         const isUUID = v => typeof v === "string" &&
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+        // sales_invoice_items.product_id is UUID and has no real relation to
+        // products.id (an integer) — it was never a reliable product link.
+        // Only keep it if the cart already sent a genuine UUID; never persist
+        // an integer id here (that previously caused "invalid input syntax
+        // for type integer" on delete, since other code assumed this column
+        // was an integer).
         const rawPid = it.productId || it.id;
         const pid = isUUID(rawPid) ? rawPid : null;
           return [
@@ -561,7 +575,7 @@ let prows = [];
       }
 const qty = it.qty || 1;
      const resolvedProductId = prows[0].id; // always the real products.id (integer) resolved above — never the raw UUID from the request
-     const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client);
+     const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client, industryId);
       const stockHere = await stockLocationService.stockAtLocation(client, resolvedProductId, resolvedWarehouseId);
       if (qty > stockHere) {
         const extra = await _tryAutoWorkOrder(resolvedProductId, prows[0].name, stockHere, qty);
@@ -570,7 +584,7 @@ const qty = it.qty || 1;
       resolved.push({ pid: resolvedProductId, qty });
     }
 for (const { pid, qty } of resolved) {
-      const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client);
+      const resolvedWarehouseId = warehouseId || await stockLocationService.getDefaultLocationId(client, industryId);
       await stockLocationService.adjustStockAtLocation(client, pid, resolvedWarehouseId, -qty);
     }
   }
@@ -659,7 +673,20 @@ for (const { pid, qty } of resolved) {
       newData: invoice,
     }).catch(() => {});
 
-    return getInvoiceById(industryId, invoice.id);
+    // The invoice is already committed to the DB at this point — everything
+    // below is just building the response. If the re-fetch throws for any
+    // reason, we must NOT let that surface as a save failure: the frontend
+    // would show "Save failed" / retry on an invoice that actually saved
+    // (this was the bug — invoice_no collisions on retry, duplicate stock
+    // deduction, and a slow, confusing UX). Fall back to the in-memory
+    // invoice object instead of failing the whole request.
+    try {
+      const full = await getInvoiceById(industryId, invoice.id);
+      if (full) return full;
+    } catch (fetchErr) {
+      console.error('[createInvoice] post-commit re-fetch failed (invoice WAS saved):', fetchErr.message);
+    }
+    return { ...invoice, items: items || [] };
   } 
 
   async function updateInvoice(industryId, id, data, userId, userName) {
@@ -741,13 +768,22 @@ if (fields.length === 0) return getInvoiceById(industryId, id);
       }).catch(() => {});
     }
 
-      return getInvoiceById(industryId, id);
+      // Same reasoning as createInvoice: the UPDATE above already
+      // committed, so a failure in this re-fetch must not be reported
+      // back to the frontend as "save failed" — the edit did save.
+      try {
+        const full = await getInvoiceById(industryId, id);
+        if (full) return full;
+      } catch (fetchErr) {
+        console.error('[updateInvoice] post-commit re-fetch failed (update WAS saved):', fetchErr.message);
+      }
+      return { id, ...data };
   }
 
 async function deleteInvoice(industryId, id, userId, userName) {
   // Reverse stock before deleting, if this invoice had deducted stock
-  const { rows } = await q(
-    `SELECT si.affects_stock,
+    const { rows } = await q(
+    `SELECT si.affects_stock, si.warehouse,
        COALESCE(json_agg(sii.*) FILTER (WHERE sii.id IS NOT NULL), '[]') AS items
      FROM sales_invoices si
      LEFT JOIN sales_invoice_items sii ON sii.invoice_id = si.id
@@ -756,15 +792,21 @@ async function deleteInvoice(industryId, id, userId, userName) {
     [id, industryId]
   );
   const invoice = rows[0];
-  if (invoice?.affects_stock) {
+   if (invoice?.affects_stock) {
+    const locId = await stockLocationService.resolveLocationId(db, industryId, invoice.warehouse);
     for (const it of invoice.items) {
-      const pid = parseInt(it.product_id, 10);
-      if (pid && !isNaN(pid)) {
-        await q(
-          `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2`,
-          [it.qty || 1, pid]
-        );
+      // product_id on sales_invoice_items is UUID, not the products.id integer —
+      // resolve the real product by name instead of parseInt'ing a UUID.
+      let prows = [];
+      if (it.product) {
+        const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.product]);
+        prows = result.rows;
       }
+      if (prows.length === 0) {
+        console.warn(`[deleteInvoice] product not found for stock addback (name: "${it.product}"), skipping`);
+        continue;
+      }
+      await stockLocationService.adjustStockAtLocation(db, prows[0].id, locId, it.qty || 1, { allowNegative: true });
     }
   }
 
@@ -882,26 +924,25 @@ async function createPOSSale(industryId, data, userId, userName) {
         throw itemErr; // surface the real error to the controller/response instead of hiding it
       }
     }
-    // Deduct stock — validate BEFORE deducting
+      // Deduct stock — validate BEFORE deducting
   if (affectsStock) {
+    const locId = await stockLocationService.resolveLocationId(db, industryId, location);
     const resolved = [];
     for (const it of items) {
       const pid = parseInt(it.productId || it.id, 10);
       if (!pid || isNaN(pid)) continue;
-      const { rows: prows } = await q(`SELECT name, COALESCE(current_stock,0) AS current_stock FROM products WHERE id = $1`, [pid]);
+      const { rows: prows } = await q(`SELECT name FROM products WHERE id = $1`, [pid]);
       if (prows.length === 0) throw new Error(`Product not found (id: ${pid})`);
       const qty = it.qty || 1;
-      if (qty > prows[0].current_stock) {
-        const extra = await _tryAutoWorkOrder(pid, prows[0].name, prows[0].current_stock, qty);
-        throw new Error(`Insufficient stock for "${prows[0].name}": current stock is ${prows[0].current_stock}, cannot sell ${qty}.${extra}`);
+      const stockHere = await stockLocationService.stockAtLocation(db, pid, locId);
+      if (qty > stockHere) {
+        const extra = await _tryAutoWorkOrder(pid, prows[0].name, stockHere, qty);
+        throw new Error(`Insufficient stock for "${prows[0].name}" at "${location}": have ${stockHere}, cannot sell ${qty}.${extra}`);
       }
       resolved.push({ pid, qty });
     }
   for (const { pid, qty } of resolved) {
-      await q(
-        `UPDATE products SET current_stock = GREATEST(0, COALESCE(current_stock,0) - $1), updated_at = NOW() WHERE id = $2`,
-        [qty, pid]
-      );
+      await stockLocationService.adjustStockAtLocation(db, pid, locId, -qty);
       notificationEngine.checkAndAlertLowStock(pid).catch(err =>
         console.error(`[createPOSSale] low stock check failed for pid=${pid}:`, err.message)
       );
@@ -955,8 +996,8 @@ params.push(id, industryId);
 
   async function deletePOSSale(industryId, id, userId, userName) {
   // Reverse stock before deleting, since a POS sale normally deducts stock
-  const { rows } = await q(
-    `SELECT ps.affects_stock,
+   const { rows } = await q(
+    `SELECT ps.affects_stock, ps.location,
        COALESCE(json_agg(psi.*) FILTER (WHERE psi.id IS NOT NULL), '[]') AS items
      FROM pos_sales ps
      LEFT JOIN pos_sale_items psi ON psi.sale_id = ps.id
@@ -966,14 +1007,20 @@ params.push(id, industryId);
   );
   const sale = rows[0];
   if (sale?.affects_stock) {
+    const locId = await stockLocationService.resolveLocationId(db, industryId, sale.location);
     for (const it of sale.items) {
-      const pid = parseInt(it.product_id, 10);
-      if (pid && !isNaN(pid)) {
-        await q(
-          `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2`,
-          [it.qty || 1, pid]
-        );
+      // product_id on pos_sale_items is UUID, not the products.id integer —
+      // resolve the real product by name instead of parseInt'ing a UUID.
+      let prows = [];
+      if (it.name) {
+        const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.name]);
+        prows = result.rows;
       }
+      if (prows.length === 0) {
+        console.warn(`[deletePOSSale] product not found for stock addback (name: "${it.name}"), skipping`);
+        continue;
+      }
+      await stockLocationService.adjustStockAtLocation(db, prows[0].id, locId, it.qty || 1, { allowNegative: true });
     }
   }
 await q("DELETE FROM pos_sales WHERE id = $1 AND industry_id = $2", [id, industryId]);

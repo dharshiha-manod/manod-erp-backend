@@ -1,9 +1,36 @@
-const getDefaultLocationId = async (client) => {
-  const { rows } = await client.query(
-    `SELECT id FROM business_locations ORDER BY is_default DESC, id ASC LIMIT 1`
-  );
+const getDefaultLocationId = async (client, industryId = null) => {
+  const { rows } = industryId
+    ? await client.query(
+        `SELECT id FROM business_locations WHERE industry_id=$1 ORDER BY is_default DESC, id ASC LIMIT 1`,
+        [industryId]
+      )
+    : await client.query(
+        `SELECT id FROM business_locations ORDER BY is_default DESC, id ASC LIMIT 1`
+      );
   if (!rows[0]) throw new Error('No business location exists. Create one in Settings before adjusting stock.');
   return rows[0].id;
+};
+
+const resolveLocationId = async (client, industryId, nameOrId) => {
+  if (nameOrId !== undefined && nameOrId !== null && nameOrId !== '') {
+    if (typeof nameOrId === 'number' || /^\d+$/.test(String(nameOrId))) {
+      return parseInt(nameOrId, 10);
+    }
+    const { rows } = industryId
+      ? await client.query(
+          `SELECT id FROM business_locations WHERE location_name=$1 AND industry_id=$2 LIMIT 1`,
+          [nameOrId, industryId]
+        )
+      : { rows: [] };
+    if (rows[0]) return rows[0].id;
+
+    const byName = await client.query(
+      `SELECT id FROM business_locations WHERE location_name=$1 LIMIT 1`,
+      [nameOrId]
+    );
+    if (byName.rows[0]) return byName.rows[0].id;
+  }
+  return getDefaultLocationId(client, industryId);
 };
 
 const adjustStockAtLocation = async (client, productId, locationId, delta, { allowNegative = false } = {}) => {
@@ -68,4 +95,4 @@ const stockByAllLocations = async (client, productId) => {
   return r.rows;
 };
 
-module.exports = { adjustStockAtLocation, stockAtLocation, stockByAllLocations, getDefaultLocationId, getDefaultLocationName: getDefaultLocationId }; 
+module.exports = { adjustStockAtLocation, stockAtLocation, stockByAllLocations, resolveLocationId, getDefaultLocationId, getDefaultLocationName: getDefaultLocationId };

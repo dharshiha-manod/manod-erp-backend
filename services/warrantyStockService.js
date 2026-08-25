@@ -5,8 +5,8 @@
  * services/productService.js
  * ====================================================
  */
-
 const pool = require('../config/database');
+const stockLocationService = require('./stockLocationService');
 
 // ─────────────────────────────────────────────────────────────
 // WARRANTIES
@@ -108,11 +108,11 @@ const deleteWarranty = async (id) => {
 // ─────────────────────────────────────────────────────────────
 // OPENING STOCK / STOCK UPDATE
 // ─────────────────────────────────────────────────────────────
-
 const setOpeningStock = async (productId, { quantity, type = 'opening', unit_cost = 0 }) => {
   // Verify product exists
-  const check = await pool.query('SELECT id, name, current_stock FROM products WHERE id = $1', [productId]);
+  const check = await pool.query('SELECT id, name, current_stock, industry_id FROM products WHERE id = $1', [productId]);
   if (!check.rows.length) throw new Error('Product not found');
+  const industryId = check.rows[0].industry_id;
 
   if (isNaN(quantity) || quantity < 0) throw new Error('Quantity must be a non-negative number');
 
@@ -129,6 +129,15 @@ const setOpeningStock = async (productId, { quantity, type = 'opening', unit_cos
       [parseInt(quantity), productId]
     );
 
+    // Keep product_stock_by_location in sync
+    const locId = await stockLocationService.getDefaultLocationId(client, industryId);
+    await client.query(
+      `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (product_id, location_id)
+       DO UPDATE SET quantity = $3, updated_at = NOW()`,
+      [productId, locId, parseInt(quantity)]
+    );
     // Log in stock_movements table (if it exists, otherwise skip gracefully)
     try {
       await client.query(
