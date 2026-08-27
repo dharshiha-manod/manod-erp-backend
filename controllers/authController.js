@@ -123,14 +123,39 @@ const login = async (req, res) => {
         error: 'Invalid email or password'
       });
     }
-
     console.log('✅ Password verified');
-// Create JWT token
-  const token = jwt.sign(
-  { id: user.id, email: user.email, name: user.full_name, full_name: user.full_name, business_id: user.business_id },
-  process.env.JWT_SECRET,
-  { expiresIn: '7d' }
-);
+
+    // Resolve role name + admin flag so the frontend never has to guess.
+    const ADMIN_ROLES = ['super admin', 'administrator', 'admin'];
+    const roleName = user.role || '';
+    const isAdmin = ADMIN_ROLES.includes(roleName.toLowerCase());
+
+    // Look up the industry this user belongs to (non-admins are locked to it).
+    let industry = null;
+    if (user.industry_id) {
+      const industryResult = await pool.query(
+        `SELECT id, name, industry_type FROM industries WHERE id = $1`,
+        [user.industry_id]
+      );
+      industry = industryResult.rows[0] || null;
+    }
+
+    // Create JWT token — now carries role + industry_id so every downstream
+    // request (and the frontend UI) can trust these without extra round-trips.
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        name: user.full_name,
+        full_name: user.full_name,
+        business_id: user.business_id,
+        role: roleName,
+        is_admin: isAdmin,
+        industry_id: user.industry_id || null,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: '7d' }
+    );
 
     console.log('🎫 Token created for user:', user.id);
 
@@ -143,7 +168,11 @@ const login = async (req, res) => {
         id: user.id,
         email: user.email,
         name: user.full_name,
-        phone: user.phone
+        phone: user.phone,
+        role: roleName,
+        is_admin: isAdmin,
+        industry_id: user.industry_id || null,
+        industry_name: industry?.name || null,
       }
     });
 

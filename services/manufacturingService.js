@@ -354,13 +354,14 @@ const _saveBomSizes = async (client, bomId, sizes = [], industryId) => {
   await client.query('DELETE FROM mfg_bom_sizes WHERE bom_id=$1', [bomId]);
   for (const s of sizes) {
     if (!s.size?.trim()) continue;
-    if (s.consumption_per_unit === undefined || s.consumption_per_unit === null || s.consumption_per_unit < 0) {
+    const consumption = s.consumption_per_unit === '' ? null : s.consumption_per_unit;
+    if (consumption === undefined || consumption === null || isNaN(Number(consumption)) || Number(consumption) < 0) {
       throw new Error(`Consumption per unit is required for size "${s.size}"`);
     }
-    await client.query(
+      await client.query(
       `INSERT INTO mfg_bom_sizes (bom_id, industry_id, size, consumption_per_unit, created_at)
        VALUES ($1,$2,$3,$4,NOW())`,
-      [bomId, industryId, s.size.trim(), s.consumption_per_unit]
+      [bomId, industryId, s.size.trim(), consumption]
     );
   }
 };

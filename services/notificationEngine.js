@@ -210,10 +210,69 @@ async function checkAndAlertLowStock(productId) {
         'System'
       ).catch(err => console.error('[NotificationEngine] low-stock To Do creation failed:', err.message));
     }
-  } catch (err) {
+   } catch (err) {
     console.error('[NotificationEngine] low-stock To Do auto-creation skipped:', err.message);
   }
 
+  return results;
+}
+
+// ── Overdue invoices → auto To Do ───────────────────────────────────────────
+// Scheduled sweep (not event-triggered like low stock, since "overdue"
+// depends on the calendar rather than a specific action). Creates one
+// actionable To Do per overdue invoice for admin/accounts staff, skipping
+// invoices that already have an open follow-up task.
+async function checkAndAlertOverdueInvoices() {
+  const results = { created: 0 };
+  try {
+    const essentialsService = require('./essentialsService');
+    const overdue = await pool.query(
+      `SELECT id, invoice_no, customer, due_date, industry_id,
+              GREATEST(COALESCE(grand_total,0) - COALESCE(paid_amount,0), 0) AS balance
+       FROM sales_invoices
+       WHERE payment_status <> 'Paid' AND due_date < CURRENT_DATE
+         AND GREATEST(COALESCE(grand_total,0) - COALESCE(paid_amount,0), 0) > 0`
+    );
+
+    const staffResult = await pool.query(
+      `SELECT id, full_name FROM users
+       WHERE status = 'active'
+         AND (LOWER(role) LIKE '%admin%' OR LOWER(role) LIKE '%account%')`
+    );
+
+    for (const inv of overdue.rows) {
+      for (const staff of staffResult.rows) {
+        const existing = await pool.query(
+          `SELECT id FROM essentials_todos
+           WHERE link_type = 'invoice' AND link_id = $1 AND assigned_to_id = $2
+             AND status <> 'Completed'
+           LIMIT 1`,
+          [inv.id, staff.id]
+        );
+        if (existing.rows.length) continue;
+
+        await essentialsService.createTodo(
+          {
+            task: `Follow up overdue invoice: ${inv.invoice_no}`,
+            description: `${inv.customer || 'Customer'} — balance ${inv.balance} is overdue (due ${new Date(inv.due_date).toLocaleDateString()}).`,
+            priority: 'High',
+            status: 'Not Started',
+            task_type: 'Team',
+            assigned_to_id: staff.id,
+            link_type: 'invoice',
+            link_id: inv.id,
+            link_label: inv.invoice_no,
+          },
+          staff.id,
+          'System',
+          inv.industry_id
+        ).then(() => results.created++)
+         .catch(err => console.error('[NotificationEngine] overdue-invoice To Do creation failed:', err.message));
+      }
+    }
+  } catch (err) {
+    console.error('[NotificationEngine] overdue-invoice To Do sweep skipped:', err.message);
+  }
   return results;
 }
 
@@ -323,6 +382,7 @@ async function sendNotification(templateType, values = {}) {
 module.exports = {
   sendNotification,
   checkAndAlertLowStock,
+  checkAndAlertOverdueInvoices,
   requestReorderFromSupplier,
   fillTags, // exported so it can be unit-tested or reused elsewhere
 };

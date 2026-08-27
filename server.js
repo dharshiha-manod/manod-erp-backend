@@ -222,6 +222,32 @@ const HRM_DAILY_CHECKS_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
       console.error('[MemoPublish] scheduled sweep failed:', err.message)
     );
   }, MEMO_PUBLISH_INTERVAL_MS);
+
+  // Reminders: fire an in-app notification the moment a reminder's
+  // date+time arrives. Same fire-on-startup + interval pattern as above.
+  const REMINDER_ALERT_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+  essentialsService.runScheduledReminderAlerts().catch(err =>
+    console.error('[Reminders] startup sweep failed:', err.message)
+  );
+  setInterval(() => {
+    essentialsService.runScheduledReminderAlerts().catch(err =>
+      console.error('[Reminders] scheduled sweep failed:', err.message)
+    );
+  }, REMINDER_ALERT_INTERVAL_MS);
+
+  // Overdue invoices: auto-create a follow-up To Do for admin/accounts
+  // staff once an invoice passes its due date unpaid. Checked every
+  // 6 hours — no reason to run this more often than the AutoFinish sweep.
+  const OVERDUE_INVOICE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+  const notificationEngine = require('./services/notificationEngine');
+  notificationEngine.checkAndAlertOverdueInvoices().catch(err =>
+    console.error('[OverdueInvoices] startup sweep failed:', err.message)
+  );
+  setInterval(() => {
+    notificationEngine.checkAndAlertOverdueInvoices().catch(err =>
+      console.error('[OverdueInvoices] scheduled sweep failed:', err.message)
+    );
+  }, OVERDUE_INVOICE_INTERVAL_MS);
 });
 process.on('SIGINT', () => {
   console.log('\n📴 Shutting down...');

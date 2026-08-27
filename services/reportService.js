@@ -1239,18 +1239,18 @@ const getSupplierCustomerReport = async (industryId, filters = {}) => {
        COALESCE(sel.total_sell_received, 0) AS sell_received
     FROM contacts c
      LEFT JOIN (
-       SELECT supplier_id, COALESCE(SUM(grand_total),0) AS total_purchased,
-              COALESCE(SUM(amount_paid), 0) AS total_purchase_paid
-       FROM purchases WHERE industry_id = $1 GROUP BY supplier_id
-     ) pur ON pur.supplier_id = c.id
-     LEFT JOIN (
-       -- UPDATED: was joining on customer NAME text (sel.customer = business_name),
-       -- which silently missed renamed/duplicate-named customers even though
-       -- sales_invoices.customer_id already exists. Now uses the real FK.
-       SELECT customer_id, COALESCE(SUM(grand_total),0) AS total_sold,
-              COALESCE(SUM(paid_amount), 0) AS total_sell_received
-       FROM sales_invoices WHERE industry_id = $1 GROUP BY customer_id
-     ) sel ON sel.customer_id = c.id
+      SELECT supplier_id, COALESCE(SUM(grand_total),0) AS total_purchased,
+             COALESCE(SUM(amount_paid), 0) AS total_purchase_paid
+      FROM purchases WHERE industry_id = $1 GROUP BY supplier_id
+    ) pur ON pur.supplier_id::text = c.id::text
+    LEFT JOIN (
+      -- UPDATED: was joining on customer NAME text (sel.customer = business_name),
+      -- which silently missed renamed/duplicate-named customers even though
+      -- sales_invoices.customer_id already exists. Now uses the real FK.
+      SELECT customer_id, COALESCE(SUM(grand_total),0) AS total_sold,
+             COALESCE(SUM(paid_amount), 0) AS total_sell_received
+      FROM sales_invoices WHERE industry_id = $1 GROUP BY customer_id
+    ) sel ON sel.customer_id::text = c.id::text
      WHERE ${whereClause} AND c.contact_type IN ('Suppliers','Customers','Both')
      ORDER BY (COALESCE(pur.total_purchased,0) + COALESCE(sel.total_sold,0)) DESC
      LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`,

@@ -75,7 +75,24 @@ const createUser = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Email already exists' });
     }
 
-  const industryId = req.industryId;
+   let industryId = req.industryId;
+
+    // Admins may explicitly target a different workspace than the one
+    // they're currently switched into (e.g. creating a Garments user
+    // while browsing the Default Industry workspace). Non-admins never
+    // reach this branch — req.isAdmin comes from requireIndustry, which
+    // already locked their own req.industryId, so this is a no-op for them.
+    if (req.isAdmin && req.body.industry_id) {
+      const requested = parseInt(req.body.industry_id, 10);
+      const industryCheck = await pool.query(
+        `SELECT id FROM industries WHERE id = $1 AND is_active = true`,
+        [requested]
+      );
+      if (industryCheck.rows.length === 0) {
+        return res.status(400).json({ success: false, error: 'Selected Industry Type is invalid.' });
+      }
+      industryId = requested;
+    }
 
     if (role) {
       const roleCheck = await pool.query('SELECT id FROM roles WHERE LOWER(role_name) = LOWER($1) AND industry_id = $2', [role, industryId]);

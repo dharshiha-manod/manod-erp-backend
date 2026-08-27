@@ -757,6 +757,57 @@ const result = await pool.query(
     if (result.rows.length === 0) throw new Error('Reminder not found');
     return result.rows[0];
   };
+
+  // Scheduled sweep — wired into server.js the same way as
+  // runScheduledMemoPublish() above. Fires an in-app notification the
+  // moment a reminder's date+time arrives, then records last_notified_date
+  // so a "One time" reminder never fires twice, while Daily/Weekly/Monthly
+  // reminders are eligible to fire again on their next occurrence.
+  const runScheduledReminderAlerts = async () => {
+    await pool.query(`ALTER TABLE essentials_reminders ADD COLUMN IF NOT EXISTS last_notified_date DATE;`);
+    const due = await pool.query(`
+      SELECT * FROM essentials_reminders
+      WHERE
+        CASE repeat_type
+          WHEN 'Daily'   THEN (last_notified_date IS NULL OR last_notified_date < CURRENT_DATE)
+                               AND event_date <= CURRENT_DATE
+                               AND COALESCE(start_time,'00:00'::time) <= CURRENT_TIME
+          WHEN 'Weekly'  THEN (last_notified_date IS NULL OR last_notified_date < CURRENT_DATE)
+                               AND event_date <= CURRENT_DATE
+                               AND EXTRACT(DOW FROM event_date) = EXTRACT(DOW FROM CURRENT_DATE)
+                               AND COALESCE(start_time,'00:00'::time) <= CURRENT_TIME
+          WHEN 'Monthly' THEN (last_notified_date IS NULL OR last_notified_date < CURRENT_DATE)
+                               AND event_date <= CURRENT_DATE
+                               AND EXTRACT(DAY FROM event_date) = EXTRACT(DAY FROM CURRENT_DATE)
+                               AND COALESCE(start_time,'00:00'::time) <= CURRENT_TIME
+          ELSE last_notified_date IS NULL
+                               AND (event_date + COALESCE(start_time,'00:00'::time)) <= NOW()
+        END
+    `);
+    if (!due.rows.length) return 0;
+
+    const notificationService = require('./notificationService');
+    for (const r of due.rows) {
+      try {
+        await notificationService.notifyUsers(
+          [{ id: r.created_by, source: 'user' }],
+          {
+            module: 'essentials',
+            eventType: 'reminder_due',
+            title: `Reminder: ${r.name}`,
+            message: r.start_time ? `Scheduled for ${r.start_time}` : 'Scheduled for today',
+            recordId: r.id,
+            industryId: r.industry_id,
+          }
+        );
+        await pool.query(`UPDATE essentials_reminders SET last_notified_date = CURRENT_DATE WHERE id = $1`, [r.id]);
+        console.log(`[Reminders] Fired "${r.name}" (#${r.id})`);
+      } catch (err) {
+        console.error(`[Reminders] Failed to fire reminder #${r.id}:`, err.message);
+      }
+    }
+    return due.rows.length;
+  };
   /* ────────────────────────────────────────────────────────────
     MESSAGES
   ──────────────────────────────────────────────────────────── */
@@ -1526,7 +1577,7 @@ const result = await pool.query(
     addMemoAttachment, deleteMemoAttachment,
     markMemoSeen, acknowledgeMemo, runScheduledMemoPublish,
     // reminders
-    fetchAllReminders, createReminder, deleteReminder,
+    fetchAllReminders, createReminder, deleteReminder, runScheduledReminderAlerts,
     // messages
     fetchContacts, fetchConversation, createMessage,
   // kb

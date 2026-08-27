@@ -7,8 +7,7 @@
  */
 
 const stockTransferService = require('../services/stockTransferService');
-// const { logActivity } = require('../services/activityLogService'); // TODO: restore once activityLogService exists
-const logActivity = () => {}; // no-op stub
+const { logActivity } = require('../services/activityLogService');
 
 // ── GET ALL STOCK TRANSFERS (list with pagination + filters) ─────────────────
 const getAllStockTransfers = async (req, res) => {

@@ -4,6 +4,21 @@ const DEFAULT_BUSINESS_ID = 1;
 exports.getIndustries = async (req, res) => {
   try {
     const industries = await industryService.listIndustries(DEFAULT_BUSINESS_ID);
+
+    // Non-admins never get the full workspace list — only their own
+    // assigned industry (if any). This is defense-in-depth: the header
+    // is now already gated in requireIndustry, but this endpoint is what
+    // populates the switcher dropdown, so it must not leak other
+    // industries' names/ids to a normal user under any circumstance.
+    const roleName = (req.userRoleName || '').toLowerCase();
+    const ADMIN_ROLES = ['super admin', 'administrator', 'admin'];
+    const isAdmin = ADMIN_ROLES.includes(roleName);
+
+    if (!isAdmin) {
+      const filtered = industries.filter(i => i.id === req.industryId);
+      return res.status(200).json({ success: true, data: filtered });
+    }
+
     res.status(200).json({ success: true, data: industries });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

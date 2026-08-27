@@ -377,7 +377,10 @@ const getFactor = async (industryId, resourceType, unit) => {
      ORDER BY (unit = $3) DESC LIMIT 1`,
     [industryId, resourceType, unit || null]
   );
-  return r.rows[0]?.factor != null ? parseFloat(r.rows[0].factor) : 0;
+  if (r.rows[0]?.factor == null) {
+    throw new Error(`No emission factor configured for "${resourceType}"${unit ? ` (${unit})` : ""}. Add one under Carbon Footprint → Emission Factors before logging this consumption.`);
+  }
+  return parseFloat(r.rows[0].factor);
 };
 
 // ═══════════════════════════════════════════════════════════════
