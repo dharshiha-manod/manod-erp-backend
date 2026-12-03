@@ -12,11 +12,11 @@ const stockLocationService = require('./stockLocationService');
 // WARRANTIES
 // ─────────────────────────────────────────────────────────────
 
-const fetchAllWarranties = async (filters = {}) => {
+const fetchAllWarranties = async (industryId, filters = {}) => {
   const { search = '', limit = 25, offset = 0 } = filters;
 
-  let where = 'WHERE 1=1';
-  const params = [];
+  let where = 'WHERE industry_id = $1';
+  const params = [industryId];
 
   if (search) {
     params.push(`%${search}%`);
@@ -44,15 +44,15 @@ const fetchAllWarranties = async (filters = {}) => {
   return { warranties: result.rows, total };
 };
 
-const fetchWarrantyById = async (id) => {
+const fetchWarrantyById = async (id, industryId) => {
   const result = await pool.query(
-    'SELECT id, name, description, duration, duration_type, created_at, updated_at FROM product_warranties WHERE id = $1',
-    [id]
+    'SELECT id, name, description, duration, duration_type, created_at, updated_at FROM product_warranties WHERE id = $1 AND industry_id = $2',
+    [id, industryId]
   );
   return result.rows[0] || null;
 };
 
-const createWarranty = async ({ name, description, duration, duration_type }) => {
+const createWarranty = async (industryId, { name, description, duration, duration_type }) => {
   if (!name?.trim())                   throw new Error('Warranty name is required');
   if (!duration || isNaN(duration))    throw new Error('Duration is required');
   if (!duration_type?.trim())          throw new Error('Duration type is required');
@@ -62,16 +62,16 @@ const createWarranty = async ({ name, description, duration, duration_type }) =>
   if (!allowed.includes(type))         throw new Error('Duration type must be days, months, or years');
 
   const result = await pool.query(
-    `INSERT INTO product_warranties (name, description, duration, duration_type)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO product_warranties (name, description, duration, duration_type, industry_id)
+     VALUES ($1, $2, $3, $4, $5)
      RETURNING id, name, description, duration, duration_type, created_at, updated_at`,
-    [name.trim(), description?.trim() || null, parseInt(duration), type]
+    [name.trim(), description?.trim() || null, parseInt(duration), type, industryId]
   );
   return result.rows[0];
 };
 
-const updateWarranty = async (id, { name, description, duration, duration_type }) => {
-  const existing = await fetchWarrantyById(id);
+const updateWarranty = async (id, industryId, { name, description, duration, duration_type }) => {
+  const existing = await fetchWarrantyById(id, industryId);
   if (!existing) throw new Error('Warranty not found');
 
   const type = duration_type ? duration_type.toLowerCase() : existing.duration_type;
@@ -83,23 +83,24 @@ const updateWarranty = async (id, { name, description, duration, duration_type }
          duration      = COALESCE($3, duration),
          duration_type = COALESCE($4, duration_type),
          updated_at    = CURRENT_TIMESTAMP
-     WHERE id = $5
+     WHERE id = $5 AND industry_id = $6
      RETURNING id, name, description, duration, duration_type, updated_at`,
     [
       name?.trim()      || null,
       description !== undefined ? (description?.trim() || null) : null,
       duration    ? parseInt(duration) : null,
       type        || null,
-      id
+      id,
+      industryId
     ]
   );
   return result.rows[0];
 };
 
-const deleteWarranty = async (id) => {
+const deleteWarranty = async (id, industryId) => {
   const result = await pool.query(
-    'DELETE FROM product_warranties WHERE id = $1 RETURNING id, name',
-    [id]
+    'DELETE FROM product_warranties WHERE id = $1 AND industry_id = $2 RETURNING id, name',
+    [id, industryId]
   );
   if (result.rows.length === 0) throw new Error('Warranty not found');
   return result.rows[0];
@@ -108,11 +109,10 @@ const deleteWarranty = async (id) => {
 // ─────────────────────────────────────────────────────────────
 // OPENING STOCK / STOCK UPDATE
 // ─────────────────────────────────────────────────────────────
-const setOpeningStock = async (productId, { quantity, type = 'opening', unit_cost = 0 }) => {
-  // Verify product exists
-  const check = await pool.query('SELECT id, name, current_stock, industry_id FROM products WHERE id = $1', [productId]);
+const setOpeningStock = async (productId, industryId, { quantity, type = 'opening', unit_cost = 0 }) => {
+  // Verify product exists AND belongs to the active industry
+  const check = await pool.query('SELECT id, name, current_stock FROM products WHERE id = $1 AND industry_id = $2', [productId, industryId]);
   if (!check.rows.length) throw new Error('Product not found');
-  const industryId = check.rows[0].industry_id;
 
   if (isNaN(quantity) || quantity < 0) throw new Error('Quantity must be a non-negative number');
 
@@ -125,8 +125,8 @@ const setOpeningStock = async (productId, { quantity, type = 'opening', unit_cos
       `UPDATE products
        SET current_stock = $1,
            updated_at    = CURRENT_TIMESTAMP
-       WHERE id = $2`,
-      [parseInt(quantity), productId]
+       WHERE id = $2 AND industry_id = $3`,
+      [parseInt(quantity), productId, industryId]
     );
 
     // Keep product_stock_by_location in sync
@@ -139,18 +139,22 @@ const setOpeningStock = async (productId, { quantity, type = 'opening', unit_cos
       [productId, locId, parseInt(quantity)]
     );
     // Log in stock_movements table (if it exists, otherwise skip gracefully)
+    // SAVEPOINT so a failure here cannot abort the whole transaction
+    await client.query('SAVEPOINT sm_log');
     try {
       await client.query(
-        `INSERT INTO stock_movements (product_id, quantity, type, unit_cost, notes, created_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
-        [productId, parseInt(quantity), type, parseFloat(unit_cost) || 0, `${type} stock entry`]
+        `INSERT INTO stock_movements (product_id, quantity, type, unit_cost, notes, created_at, industry_id)
+         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, $6)`,
+        [productId, parseInt(quantity), type, parseFloat(unit_cost) || 0, `${type} stock entry`, industryId]
       );
+      await client.query('RELEASE SAVEPOINT sm_log');
     } catch {
       // stock_movements table may not exist yet — not fatal
+      await client.query('ROLLBACK TO SAVEPOINT sm_log');
     }
 
     await client.query('COMMIT');
-    const updated = await client.query('SELECT id, name, current_stock FROM products WHERE id = $1', [productId]);
+    const updated = await client.query('SELECT id, name, current_stock FROM products WHERE id = $1 AND industry_id = $2', [productId, industryId]);
     return updated.rows[0];
   } catch (err) {
     await client.query('ROLLBACK');

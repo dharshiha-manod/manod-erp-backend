@@ -5,11 +5,11 @@ const { requirePermission, requireAnyPermission } = require('../middleware/permi
 
 const {
   // leads
-  getLeads, getLeadById, createLead, updateLead, deleteLead, convertLead,
+  getLeads, getLeadById, createLead, updateLead, deleteLead, convertLead, updateLeadStage,
   // followups
   getFollowups, createFollowup, updateFollowup, deleteFollowup,
   // campaigns
-  getCampaigns, createCampaign, updateCampaign, deleteCampaign,
+  getCampaigns, createCampaign, updateCampaign, deleteCampaign, sendCampaign,
   // proposals
   getProposals, createProposal, updateProposal, deleteProposal, sendProposal,
   // templates
@@ -38,6 +38,7 @@ router.post('/leads', anyLeads, createLead);
 router.put('/leads/:id', anyLeads, updateLead);
 router.delete('/leads/:id', anyLeads, deleteLead);
 router.patch('/leads/:id/convert', anyLeads, convertLead);
+router.patch('/leads/:id/stage', anyLeads, updateLeadStage);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // FOLLOW-UPS ROUTES
@@ -54,7 +55,7 @@ router.get('/campaigns', anyCampaigns, getCampaigns);
 router.post('/campaigns', anyCampaigns, createCampaign);
 router.put('/campaigns/:id', anyCampaigns, updateCampaign);
 router.delete('/campaigns/:id', anyCampaigns, deleteCampaign);
-
+router.post('/campaigns/:id/send', anyCampaigns, sendCampaign);
 // ═══════════════════════════════════════════════════════════════════════════
 // PROPOSALS ROUTES
 // ═══════════════════════════════════════════════════════════════════════════

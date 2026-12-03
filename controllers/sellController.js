@@ -50,30 +50,76 @@ const createInvoice = async (req, res) => {
   try {
     const userId = req.user?.id || null;
     const userName = req.user?.name || req.user?.full_name || req.user?.username || req.user?.email || null;
-const data = await sellService.createInvoice(req.industryId, req.body, userId, userName);
+    const data = await sellService.createInvoice(req.industryId, req.body, userId, userName);
     logActivity({ userId: req.user?.id || null, module: 'Sales', action: `Created Invoice ${data.invoiceNo || data.id}`, detail: `${data.customer || ''} – ₹${data.grandTotal || 0}`, req });
 
     (async () => {
       try {
-        let customerEmail = data.email;
-        if (!customerEmail && data.customerId) {
+        const customerId = data.customerId || req.body.customerId || req.body.customer_id;
+        let customerEmail = data.email || req.body.email;
+        console.log('[DEBUG] industryId:', req.industryId, 'customerId:', customerId, 'data keys:', Object.keys(data || {}));
+
+        if (!customerEmail && customerId) {
           const contactService = require('../services/contactService');
-          const contact = await contactService.fetchContactById(data.customerId);
+          const contact = await contactService.fetchContactById(req.industryId, customerId);
+          console.log('[DEBUG] contact:', contact);
           customerEmail = contact?.email;
         }
         if (!customerEmail) {
           console.log(`[Notify] SKIPPED customer_new_sale — no email on record for customer "${data.customer}"`);
           return;
         }
+                const fmtDate = (d) => {
+          const x = d ? new Date(d) : new Date();
+          return isNaN(x) ? '' : x.toLocaleDateString('en-IN');
+        };
+        const money = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+        const items = Array.isArray(data.items) ? data.items : [];
+        const total = Number(data.grandTotal || 0);
+        const paid  = Number(data.paidAmount || 0);
+        const cell  = 'padding:10px 8px;border-bottom:1px solid #e5e7eb;';
+
+        const invoiceDetails = `
+<table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb">
+  <tr><td style="padding:8px 12px;color:#6b7280">Invoice No</td><td style="padding:8px 12px;text-align:right"><b>${data.invoiceNo || ''}</b></td></tr>
+  <tr><td style="padding:8px 12px;color:#6b7280">Invoice Date</td><td style="padding:8px 12px;text-align:right">${fmtDate(data.invoiceDate)}</td></tr>
+  <tr><td style="padding:8px 12px;color:#6b7280">Due Date</td><td style="padding:8px 12px;text-align:right">${fmtDate(data.dueDate)}</td></tr>
+</table>`;
+
+        const itemsTable = items.length ? `
+<table style="width:100%;border-collapse:collapse;font-size:13px;margin:16px 0">
+  <tr style="background:#14532d;color:#ffffff">
+    <th style="padding:10px 8px;text-align:left">Item</th>
+    <th style="padding:10px 8px;text-align:right">Qty</th>
+    <th style="padding:10px 8px;text-align:right">Price</th>
+    <th style="padding:10px 8px;text-align:right">Total</th>
+  </tr>
+  ${items.map(i => `<tr>
+    <td style="${cell}">${i.product || ''}</td>
+    <td style="${cell}text-align:right">${i.qty}</td>
+    <td style="${cell}text-align:right">${money(i.unitPrice)}</td>
+    <td style="${cell}text-align:right">${money(i.lineTotal)}</td>
+  </tr>`).join('')}
+</table>` : '';
+
+        const totalsTable = `
+<table style="width:100%;border-collapse:collapse;margin:16px 0">
+  <tr><td style="padding:6px 8px;color:#6b7280">Total Amount</td><td style="padding:6px 8px;text-align:right">Rs. ${money(total)}</td></tr>
+  <tr><td style="padding:6px 8px;color:#6b7280">Paid</td><td style="padding:6px 8px;text-align:right">Rs. ${money(paid)}</td></tr>
+  <tr style="background:#ecfdf5"><td style="padding:10px 8px"><b>Balance Due</b></td><td style="padding:10px 8px;text-align:right;color:#14532d"><b>Rs. ${money(total - paid)}</b></td></tr>
+</table>`;
+
         await notificationEngine.sendNotification('customer_new_sale', {
+          industry_id: req.industryId,
           contact_name: data.customer,
           email: customerEmail,
           invoice_number: data.invoiceNo,
-          invoice_url: `${process.env.FRONTEND_URL || ''}/sales/invoice/${data.id}`,
-          total_amount: data.grandTotal,
-          paid_amount: data.paidAmount,
-          due_amount: Number(data.grandTotal || 0) - Number(data.paidAmount || 0),
-          due_date: data.dueDate,
+          invoice_details: invoiceDetails,
+          items_table: itemsTable,
+          totals_table: totalsTable,
+          wrapLayout: true,
+          wrapTitle: 'Sales Invoice',
         });
       } catch (e) {
         console.error('[Notify] failed:', e.message);
@@ -87,25 +133,93 @@ const data = await sellService.createInvoice(req.industryId, req.body, userId, u
     err(res, e, "Failed to create invoice");
   }
 };
-
 const updateInvoice = async (req, res) => {
   try {
     const userId = req.user?.id || null;
     const userName = req.user?.name || req.user?.full_name || req.user?.username || req.user?.email || null;
-   const data = await sellService.updateInvoice(req.industryId, req.params.id, req.body, userId, userName);
+    const data = await sellService.updateInvoice(req.industryId, req.params.id, req.body, userId, userName);
     ok(res, data);
   } catch (e) { err(res, e, "Failed to update invoice"); }
+};
+
+// Manually (re)send an invoice to the customer from the invoice view popup.
+const sendInvoiceEmail = async (req, res) => {
+  try {
+    const data = await sellService.getInvoiceById(req.industryId, req.params.id);
+    if (!data) return res.status(404).json({ success: false, message: "Invoice not found" });
+
+    let customerEmail = req.body?.email || data.email;
+    const customerId = data.customerId;
+    if (!customerEmail && customerId) {
+      const contactService = require('../services/contactService');
+      const contact = await contactService.fetchContactById(req.industryId, customerId);
+      customerEmail = contact?.email;
+    }
+    if (!customerEmail) {
+      return res.status(400).json({ success: false, message: `No email on record for "${data.customer || 'this customer'}". Add it in Contacts first.` });
+    }
+
+    const fmtD = (d) => { const x = d ? new Date(d) : new Date(); return isNaN(x) ? '' : x.toLocaleDateString('en-IN'); };
+    const money = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.grandTotal || 0);
+    const paid  = Number(data.paidAmount || 0);
+    const cell  = 'padding:10px 8px;border-bottom:1px solid #e5e7eb;';
+
+    const invoiceDetails = `
+<table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f9fafb">
+  <tr><td style="padding:8px 12px;color:#6b7280">Invoice No</td><td style="padding:8px 12px;text-align:right"><b>${data.invoiceNo || ''}</b></td></tr>
+  <tr><td style="padding:8px 12px;color:#6b7280">Invoice Date</td><td style="padding:8px 12px;text-align:right">${fmtD(data.invoiceDate)}</td></tr>
+  <tr><td style="padding:8px 12px;color:#6b7280">Due Date</td><td style="padding:8px 12px;text-align:right">${fmtD(data.dueDate)}</td></tr>
+</table>`;
+    const itemsTable = items.length ? `
+<table style="width:100%;border-collapse:collapse;font-size:13px;margin:16px 0">
+  <tr style="background:#14532d;color:#ffffff">
+    <th style="padding:10px 8px;text-align:left">Item</th>
+    <th style="padding:10px 8px;text-align:right">Qty</th>
+    <th style="padding:10px 8px;text-align:right">Price</th>
+    <th style="padding:10px 8px;text-align:right">Total</th>
+  </tr>
+  ${items.map(i => `<tr>
+    <td style="${cell}">${i.product || ''}</td>
+    <td style="${cell}text-align:right">${i.qty}</td>
+    <td style="${cell}text-align:right">${money(i.unitPrice)}</td>
+    <td style="${cell}text-align:right">${money(i.lineTotal)}</td>
+  </tr>`).join('')}
+</table>` : '';
+    const totalsTable = `
+<table style="width:100%;border-collapse:collapse;margin:16px 0">
+  <tr><td style="padding:6px 8px;color:#6b7280">Total Amount</td><td style="padding:6px 8px;text-align:right">Rs. ${money(total)}</td></tr>
+  <tr><td style="padding:6px 8px;color:#6b7280">Paid</td><td style="padding:6px 8px;text-align:right">Rs. ${money(paid)}</td></tr>
+  <tr style="background:#ecfdf5"><td style="padding:10px 8px"><b>Balance Due</b></td><td style="padding:10px 8px;text-align:right;color:#14532d"><b>Rs. ${money(Math.max(total - paid, 0))}</b></td></tr>
+</table>`;
+
+    const result = await notificationEngine.sendNotification('customer_new_sale', {
+      industry_id: req.industryId,
+      contact_name: data.customer,
+      email: customerEmail,
+      invoice_number: data.invoiceNo,
+      invoice_details: invoiceDetails,
+      items_table: itemsTable,
+      totals_table: totalsTable,
+      wrapLayout: true,
+      wrapTitle: 'Sales Invoice',
+    });
+    if (result?.skipped) {
+      return res.status(400).json({ success: false, message: result.reason || "Email skipped (check the notification template is enabled)." });
+    }
+    res.json({ success: true, message: `Invoice emailed to ${customerEmail}` });
+  } catch (e) { err(res, e, "Failed to send invoice email"); }
 };
 
 const deleteInvoice = async (req, res) => {
   try {
     const userId = req.user?.id || null;
     const userName = req.user?.name || req.user?.full_name || req.user?.username || req.user?.email || null;
-await sellService.deleteInvoice(req.industryId, req.params.id, userId, userName);
+    await sellService.deleteInvoice(req.industryId, req.params.id, userId, userName);
     ok(res, { deleted: true });
   } catch (e) { err(res, e, "Failed to delete invoice"); }
 };
-
 // ═══════════════════════════════════════════════════════════════
 // POS SALES
 // ═══════════════════════════════════════════════════════════════
@@ -445,7 +559,7 @@ const importSales = [
 
 module.exports = {
   // Invoices
-  getAllInvoices, getInvoiceById, createInvoice, updateInvoice, deleteInvoice,
+  getAllInvoices, getInvoiceById, createInvoice, updateInvoice, deleteInvoice, sendInvoiceEmail,
   // POS
   getAllPOSSales, getPOSSaleById, createPOSSale, updatePOSSale, deletePOSSale,
   // Quotations

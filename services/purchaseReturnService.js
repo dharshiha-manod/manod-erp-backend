@@ -16,11 +16,13 @@ const { logAudit } = require('./auditLogService');
 // Resolve a free-text location name (as stored on purchase_returns.location)
 // to a business_locations.id, so stock can be deducted from the correct
 // location row in product_stock_by_location — not just the global total.
-const resolveLocationId = async (client, locationName) => {
+const resolveLocationId = async (client, locationName, industryId) => {
   if (!locationName) return null;
   const { rows } = await client.query(
-    `SELECT id FROM business_locations WHERE location_name ILIKE $1 LIMIT 1`,
-    [locationName]
+    `SELECT id FROM business_locations
+      WHERE location_name ILIKE $1 AND industry_id IS NOT DISTINCT FROM $2
+      ORDER BY id LIMIT 1`,
+    [locationName, industryId]
   );
   return rows[0]?.id || null;
 };
@@ -208,7 +210,7 @@ for (const item of items) {
       const pid = item.product_id; // UUID string — do NOT parseInt this
       const qtyInt = Math.round(qty); // stock is tracked as integer units
       if (pid && qtyInt > 0) {
-        const locationId = await resolveLocationId(client, body.location);
+        const locationId = await resolveLocationId(client, body.location, industryId);
         // adjustStockAtLocation updates product_stock_by_location for the
         // matched location AND recomputes products.current_stock as the
         // correct sum across all locations — so the two numbers never
@@ -300,7 +302,7 @@ for (const oi of oldItems.rows) {
     const pid = oi.product_id; // UUID string — do NOT parseInt this
     const qty = Math.round(parseFloat(oi.quantity) || 0);
     if (pid && qty > 0) {
-      const oldLocationId = await resolveLocationId(client, existingReturn.location);
+      const oldLocationId = await resolveLocationId(client, existingReturn.location, industryId);
       await adjustStockAtLocation(client, pid, oldLocationId, qty, { allowNegative: true });
     }
   }
@@ -323,7 +325,7 @@ for (const oi of oldItems.rows) {
  const pid = item.product_id; // UUID string — do NOT parseInt this
     const qtyInt = Math.round(qty); // current_stock is INTEGER
     if (pid && qtyInt > 0) {
-      const newLocationId = await resolveLocationId(client, body.location);
+      const newLocationId = await resolveLocationId(client, body.location, industryId);
       await adjustStockAtLocation(client, pid, newLocationId, -qtyInt, { allowNegative: false });
       notificationEngine.checkAndAlertLowStock(pid).catch(err =>
         console.error('[PurchaseReturn] low stock alert check failed:', err.message)
@@ -364,7 +366,7 @@ await client.query('BEGIN');
       [id, industryId]
     );
     if (returnRow.rows.length === 0) throw new Error('Purchase return not found');
-    const locationId = await resolveLocationId(client, returnRow.rows[0].location);
+    const locationId = await resolveLocationId(client, returnRow.rows[0].location, industryId);
 
     const items = await client.query(
       `SELECT product_id, quantity FROM purchase_return_items WHERE purchase_return_id = $1`,
@@ -419,5 +421,77 @@ const bulkDeleteReturns = async (industryId, ids, userId, userName) => {
   }
   return results;
 };
+// ── EMAIL RETURN NOTICE TO SUPPLIER ──────────────────────────────────────────
+const sendReturnToSupplier = async (industryId, id, userName) => {
+  const ret = await fetchReturnById(industryId, id);
+  if (!ret) throw new Error('Purchase return not found');
 
-module.exports = { fetchAllReturns, fetchReturnById, createReturn, updateReturn, deleteReturn, bulkDeleteReturns };
+  const sres = await pool.query(
+    `SELECT name, email FROM contacts WHERE id = $1 AND industry_id IS NOT DISTINCT FROM $2`,
+    [ret.supplier_id, industryId]
+  );
+  const supplier = sres.rows[0];
+  if (!supplier || !supplier.email) {
+    throw new Error('This supplier has no email address. Add it in Contacts first.');
+  }
+  const supplierName = (supplier.name && supplier.name.trim()) || ret.supplier_name || 'Sir / Madam';
+
+  const transporter = require('./notificationEngine').getTransporter();
+  if (!transporter) {
+    throw new Error('Email is not configured on the server (.env needs EMAIL_HOST, EMAIL_USER, EMAIL_PASS)');
+  }
+
+  const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const money = (v) => Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const qtyFmt = (v) => Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 4 });
+  const dateStr = new Date(ret.return_date || Date.now()).toLocaleDateString('en-IN');
+  const cell = 'padding:8px;border:1px solid #e5e7eb';
+
+  const total    = Number(ret.total_amount) || 0;
+  const refunded = Number(ret.amount_paid)  || 0;
+  const pending  = Number(ret.payment_due)  || 0;
+  const parent   = ret.purchase_ref ? ` (against ${ret.purchase_ref})` : '';
+  const subject  = `Purchase Return ${ret.return_number}${parent}`;
+
+  const rowsHtml = (ret.items || []).map((it, i) => `
+    <tr>
+      <td style="${cell}">${i + 1}</td>
+      <td style="${cell}">${esc(it.product_name)}${it.product_sku ? `<br><small style="color:#6b7280">${esc(it.product_sku)}</small>` : ''}</td>
+      <td style="${cell};text-align:right">${qtyFmt(it.quantity)}</td>
+      <td style="${cell};text-align:right">₹${money(it.unit_price)}</td>
+      <td style="${cell};text-align:right">₹${money(it.total_amount)}</td>
+    </tr>`).join('');
+
+  const refundNote = pending > 0
+    ? `Kindly refund <b>₹${money(pending)}</b> or adjust it against our account.`
+    : `Refund of <b>₹${money(refunded)}</b> has been received. Thank you.`;
+
+  const html = `
+  <div style="font-family:Arial,sans-serif;max-width:640px;margin:auto;color:#111827;font-size:14px;line-height:1.6">
+    <h2 style="color:#b45309;margin-bottom:4px">Purchase Return ${esc(ret.return_number)}</h2>
+    <p style="margin-top:0;color:#6b7280">Manod Technologies &middot; ${esc(dateStr)}${ret.purchase_ref ? ` &middot; Against ${esc(ret.purchase_ref)}` : ''}</p>
+    <p>Dear ${esc(supplierName)},</p>
+    <p>We are returning the following goods to you.${ret.reason ? ` Reason: <b>${esc(ret.reason)}</b>.` : ''}</p>
+    <table style="border-collapse:collapse;width:100%;margin:16px 0">
+      <thead><tr style="background:#f3f4f6">
+        <th style="${cell};text-align:left">#</th><th style="${cell};text-align:left">Product</th>
+        <th style="${cell};text-align:right">Qty</th><th style="${cell};text-align:right">Unit Price</th>
+        <th style="${cell};text-align:right">Total</th>
+      </tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+    <p style="text-align:right;font-size:16px;margin:4px 0"><b>Total Returned: ₹${money(total)}</b></p>
+    <div style="margin-top:16px;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;background:#f9fafb">${refundNote}</div>
+    <p style="margin-top:20px">Thank you,<br>${esc(userName || 'Manod Technologies')}</p>
+  </div>`;
+
+  const fromName = process.env.EMAIL_FROM_NAME || 'Manod ERP';
+  await transporter.sendMail({
+    from: `"${fromName}" <${process.env.EMAIL_USER}>`,
+    to: supplier.email,
+    subject,
+    html,
+  });
+  return { sentTo: supplier.email, return_number: ret.return_number };
+};
+module.exports = { fetchAllReturns, fetchReturnById, createReturn, updateReturn, deleteReturn, bulkDeleteReturns, sendReturnToSupplier };

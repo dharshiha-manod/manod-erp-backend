@@ -19,4 +19,17 @@ const requireAdmin = (req, res, next) => {
   });
 };
 
-module.exports = { requireAdmin };
+/**
+ * Blocks a route unless the user is a Super Admin. Must run AFTER
+ * requireIndustry (it reads req.isSuperAdmin).
+ */
+const requireSuperAdmin = (req, res, next) => {
+  if (req.isSuperAdmin) return next();
+  return res.status(403).json({
+    success: false,
+    error: 'Super Admin access required',
+    code: 'SUPER_ADMIN_ONLY',
+  });
+};
+
+module.exports = { requireAdmin, requireSuperAdmin };

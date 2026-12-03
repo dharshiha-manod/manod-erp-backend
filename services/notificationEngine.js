@@ -62,7 +62,7 @@ function fillTags(text, values = {}) {
 // ── Find the most recent supplier a product was bought from ──────────────────
 // Joins purchase_items -> purchases -> contacts, ordered by purchase date,
 // so we can tell the alert recipient exactly who to reorder from.
-async function getLastSupplierForProduct(productId) {
+async function getLastSupplierForProduct(productId, industryId = null) {
   if (!productId) return null;
   try {
     const result = await pool.query(
@@ -77,9 +77,10 @@ async function getLastSupplierForProduct(productId) {
        JOIN purchases p ON p.id = pi.purchase_id
        LEFT JOIN contacts c ON c.id = p.supplier_id
        WHERE pi.product_id = $1
+         AND ($2::int IS NULL OR p.industry_id = $2::int)
        ORDER BY p.purchase_date DESC, p.id DESC
        LIMIT 1`,
-      [productId]
+      [productId, industryId]
     );
     return result.rows[0] || null;
   } catch (err) {
@@ -93,7 +94,7 @@ async function getLastSupplierForProduct(productId) {
 //   1) Whatever addresses are listed in ADMIN_ALERT_EMAIL (.env), comma-separated
 //   2) Any active user whose role contains "admin" or "inventory" (case-insensitive)
 // This is INTERNAL STAFF ONLY — suppliers are never included here.
-async function getInternalAlertEmails() {
+async function getInternalAlertEmails(industryId = null) {
   const emails = new Set();
 
   (process.env.ADMIN_ALERT_EMAIL || process.env.EMAIL_USER || '')
@@ -106,7 +107,9 @@ async function getInternalAlertEmails() {
     const result = await pool.query(
       `SELECT email FROM users
        WHERE status = 'active'
-         AND (LOWER(role) LIKE '%admin%' OR LOWER(role) LIKE '%inventory%')`
+         AND (LOWER(role) LIKE '%admin%' OR LOWER(role) LIKE '%inventory%')
+         AND ($1::int IS NULL OR industry_id = $1::int OR industry_id IS NULL)`,
+      [industryId]
     );
     result.rows.forEach((r) => r.email && emails.add(r.email));
   } catch (err) {
@@ -130,7 +133,7 @@ async function checkAndAlertLowStock(productId) {
   let product;
   try {
     const result = await pool.query(
-      `SELECT id, name, sku, COALESCE(current_stock,0) AS current_stock, COALESCE(alert_qty,0) AS alert_qty
+      `SELECT id, name, sku, industry_id, COALESCE(current_stock,0) AS current_stock, COALESCE(alert_qty,0) AS alert_qty
        FROM products WHERE id = $1`,
       [productId]
     );
@@ -146,9 +149,10 @@ async function checkAndAlertLowStock(productId) {
     return { skipped: true, reason: 'Stock above alert threshold' };
   }
 
-  const supplier = await getLastSupplierForProduct(productId);
+  const supplier = await getLastSupplierForProduct(productId, product.industry_id);
 
   const values = {
+    industry_id: product.industry_id,
     product_name: product.name,
     sku: product.sku || '',
     current_stock: product.current_stock,
@@ -159,7 +163,7 @@ async function checkAndAlertLowStock(productId) {
     last_purchase_price: supplier ? (supplier.unit_cost || '') : '',
   };
 
-  const internalEmails = await getInternalAlertEmails();
+  const internalEmails = await getInternalAlertEmails(product.industry_id);
   const results = { skipped: false, sentTo: [] };
 
   for (const email of internalEmails) {
@@ -178,7 +182,9 @@ async function checkAndAlertLowStock(productId) {
     const staffResult = await pool.query(
       `SELECT id, full_name FROM users
        WHERE status = 'active'
-         AND (LOWER(role) LIKE '%admin%' OR LOWER(role) LIKE '%inventory%')`
+         AND (LOWER(role) LIKE '%admin%' OR LOWER(role) LIKE '%inventory%')
+         AND ($1::int IS NULL OR industry_id = $1::int OR industry_id IS NULL)`,
+      [product.industry_id]
     );
     for (const staff of staffResult.rows) {
       // Skip if an open (not Completed) reorder task for this exact product
@@ -207,7 +213,8 @@ async function checkAndAlertLowStock(productId) {
           link_label: product.name,
         },
         staff.id,
-        'System'
+        'System',
+        product.industry_id
       ).catch(err => console.error('[NotificationEngine] low-stock To Do creation failed:', err.message));
     }
    } catch (err) {
@@ -288,18 +295,19 @@ async function requestReorderFromSupplier(productId, quantity, requestedBy = {})
   }
 
   const productResult = await pool.query(
-    `SELECT id, name, sku FROM products WHERE id = $1`,
+    `SELECT id, name, sku, industry_id FROM products WHERE id = $1`,
     [productId]
   );
   const product = productResult.rows[0];
   if (!product) return { skipped: true, reason: 'Product not found' };
 
-  const supplier = await getLastSupplierForProduct(productId);
+  const supplier = await getLastSupplierForProduct(productId, product.industry_id);
   if (!supplier || !supplier.supplier_email) {
     return { skipped: true, reason: 'No supplier email on record for this product' };
   }
 
   const values = {
+    industry_id: product.industry_id,
     product_name: product.name,
     sku: product.sku || '',
     supplier_name: supplier.supplier_name || '',
@@ -311,9 +319,38 @@ async function requestReorderFromSupplier(productId, quantity, requestedBy = {})
   console.log(`[Notify] Reorder request for "${product.name}" x${quantity} -> ${supplier.supplier_email} (${r.sent ? 'sent' : 'skipped: ' + r.reason})`);
   return r;
 }
+// Wraps the email body in a branded layout (only used when caller asks for it)
+function wrapEmailLayout(inner, title = '') {
+  return `<div style="background:#f3f4f6;padding:24px 0;font-family:Arial,sans-serif">
+  <div style="max-width:620px;margin:auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden">
+    <div style="background:#14532d;color:#ffffff;padding:22px 28px">
+      <div style="font-size:20px;font-weight:bold">Manod Technologies</div>
+      <div style="font-size:13px;margin-top:4px;opacity:0.85">${title}</div>
+    </div>
+    <div style="padding:28px;color:#111827;font-size:14px;line-height:1.6">${inner}</div>
+    <div style="background:#f9fafb;padding:14px 28px;font-size:12px;color:#6b7280;text-align:center">This is an automated email from Manod ERP.</div>
+  </div>
+</div>`;
+}
 
 /**
  * SEND NOTIFICATION
+ * @param {string} templateType  e.g. 'customer_new_sale', 'supplier_new_order'
+/**
+ * SEND NOTIFICATION
+ // Wraps the email body in a branded layout (only used when caller asks for it)
+function wrapEmailLayout(inner, title = '') {
+  return `<div style="background:#f3f4f6;padding:24px 0;font-family:Arial,sans-serif">
+  <div style="max-width:620px;margin:auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden">
+    <div style="background:#14532d;color:#ffffff;padding:22px 28px">
+      <div style="font-size:20px;font-weight:bold">Manod Technologies</div>
+      <div style="font-size:13px;margin-top:4px;opacity:0.85">${title}</div>
+    </div>
+    <div style="padding:28px;color:#111827;font-size:14px;line-height:1.6">${inner}</div>
+    <div style="background:#f9fafb;padding:14px 28px;font-size:12px;color:#6b7280;text-align:center">This is an automated email from Manod ERP.</div>
+  </div>
+</div>`;
+}
  * @param {string} templateType  e.g. 'customer_new_sale', 'supplier_new_order'
  * @param {object} values        real data to fill into {tags}, must include
  *                                a `to` OR `email` field for the recipient address
@@ -326,7 +363,10 @@ async function sendNotification(templateType, values = {}) {
   console.log(`[Notify] sendNotification called for "${templateType}"`);
 
   // 1. Load the saved template for this event type
-  const template = await notificationTemplateService.fetchTemplateByType(templateType);
+  const template = await notificationTemplateService.fetchTemplateByType(
+    templateType,
+    values.industry_id ?? values.industryId ?? null
+  );
 
   if (!template) {
     console.log(`[Notify] SKIPPED — no template saved for "${templateType}"`);
@@ -353,7 +393,8 @@ async function sendNotification(templateType, values = {}) {
 
   // 4. Fill in the {tags}
   const subject = fillTags(template.email_subject || `Notification: ${templateType}`, values);
-  const html = fillTags(template.email_body, values);
+  let html = fillTags(template.email_body, values);
+  if (values.wrapLayout) html = wrapEmailLayout(html, values.wrapTitle);
 
   // 5. Send it
   const t = getTransporter();
@@ -385,4 +426,5 @@ module.exports = {
   checkAndAlertOverdueInvoices,
   requestReorderFromSupplier,
   fillTags, // exported so it can be unit-tested or reused elsewhere
+  getTransporter, // exported so purchaseService can send the PO email directly
 };

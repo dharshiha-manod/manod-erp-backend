@@ -82,7 +82,9 @@ const createUser = async (req, res) => {
     // while browsing the Default Industry workspace). Non-admins never
     // reach this branch — req.isAdmin comes from requireIndustry, which
     // already locked their own req.industryId, so this is a no-op for them.
-    if (req.isAdmin && req.body.industry_id) {
+    // Only the Super Admin may create a user in a different industry.
+    // Admins always create users inside their own industry.
+    if (req.isSuperAdmin && req.body.industry_id) {
       const requested = parseInt(req.body.industry_id, 10);
       const industryCheck = await pool.query(
         `SELECT id FROM industries WHERE id = $1 AND is_active = true`,
@@ -92,6 +94,10 @@ const createUser = async (req, res) => {
         return res.status(400).json({ success: false, error: 'Selected Industry Type is invalid.' });
       }
       industryId = requested;
+    }
+
+    if (role && String(role).trim().toLowerCase() === 'super admin' && !req.isSuperAdmin) {
+      return res.status(403).json({ success: false, error: 'Only a Super Admin can create another Super Admin' });
     }
 
     if (role) {
@@ -149,6 +155,10 @@ const updateUser = async (req, res) => {
     const existing = await pool.query('SELECT id FROM users WHERE id = $1 AND industry_id = $2', [id, industryId]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'User not found' });
+    }
+
+    if (role && String(role).trim().toLowerCase() === 'super admin' && !req.isSuperAdmin) {
+      return res.status(403).json({ success: false, error: 'Only a Super Admin can assign the Super Admin role' });
     }
 
     if (role) {

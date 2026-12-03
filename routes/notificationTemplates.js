@@ -9,6 +9,7 @@ const express = require('express');
 const router = express.Router();
 
 const authenticateToken = require('../middleware/auth');
+const requireIndustry = require('../middleware/industry');
 const { requireAnyPermission } = require('../middleware/permission');
 const ctrl = require('../controllers/notificationTemplateController');
 
@@ -28,14 +29,14 @@ const SETTINGS_ACCESS = [
  * GET ALL NOTIFICATION TEMPLATES
  * GET /api/notification-templates
  */
-router.get('/', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.getAllTemplates);
+router.get('/', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.getAllTemplates);
 
 /**
  * GET TEMPLATE BY TYPE  (used by the frontend to load a tab's form)
  * GET /api/notification-templates/type/:templateType
  * Always returns 200 with an empty shell if nothing's saved yet.
  */
-router.get('/type/:templateType', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.getTemplateByType);
+router.get('/type/:templateType', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.getTemplateByType);
 
 /**
  * SAVE (UPSERT) TEMPLATE BY TYPE  (used by the frontend Save button)
@@ -43,42 +44,42 @@ router.get('/type/:templateType', authenticateToken, requireAnyPermission(SETTIN
  * Body: { email_subject, cc_email, bcc_email, email_body, auto_email,
  *          sms_body, auto_sms, whatsapp_body, auto_whatsapp }
  */
-router.put('/type/:templateType', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.upsertTemplateByType);
+router.put('/type/:templateType', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.upsertTemplateByType);
 
 /**
  * GET NOTIFICATION TEMPLATE BY ID
  * GET /api/notification-templates/:id
  */
-router.get('/:id', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.getTemplateById);
+router.get('/:id', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.getTemplateById);
 
 /**
  * CREATE NEW NOTIFICATION TEMPLATE
  * POST /api/notification-templates
  */
-router.post('/', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.createTemplate);
+router.post('/', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.createTemplate);
 
 /**
  * UPDATE NOTIFICATION TEMPLATE BY ID
  * PUT /api/notification-templates/:id
  */
-router.put('/:id', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.updateTemplate);
+router.put('/:id', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.updateTemplate);
 
 /**
  * DELETE NOTIFICATION TEMPLATE (soft delete)
  * DELETE /api/notification-templates/:id
  */
-router.delete('/:id', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.deleteTemplate);
+router.delete('/:id', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.deleteTemplate);
 
 /**
  * GET ACTIVE TEMPLATES FOR A CHANNEL (used by the automation engine)
  * GET /api/notification-templates/active/:channel
  */
-router.get('/active/:channel', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.getActiveTemplatesByChannel);
+router.get('/active/:channel', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.getActiveTemplatesByChannel);
 
 /**
  * UPDATE AUTOMATION FLAGS ONLY
  * PATCH /api/notification-templates/:id/automation
  */
-router.patch('/:id/automation', authenticateToken, requireAnyPermission(SETTINGS_ACCESS), ctrl.updateTemplateAutomation);
+router.patch('/:id/automation', authenticateToken, requireIndustry, requireAnyPermission(SETTINGS_ACCESS), ctrl.updateTemplateAutomation);
 
 module.exports = router;

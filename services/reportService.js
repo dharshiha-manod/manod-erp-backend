@@ -44,19 +44,26 @@ function pushDateRange(params, whereArr, column, date_from, date_to) {
 // Rows written before this migration have industry_id = NULL and are
 // excluded from every industry's view (nothing deleted, just untagged).
 // ═══════════════════════════════════════════════════════════════════════════
-const getActivityLogReport = async (industryId, filters = {}) => {
+const getActivityLogReport = async (industryId, filters = {}, opts = {}) => {
+  // opts.allIndustries === true (Super Admin only, decided by the controller)
+  // returns EVERY industry's logs, including old rows that have no industry.
+  const allIndustries = opts.allIndustries === true;
+  const authOnly = opts.authOnly === true; // Super Admin "Login / Logout" view
   const { user = '', module = '', search = '', date_from = '', date_to = '', page = 1, limit = 25 } = filters;
 
   const where = ['1=1'];
   const params = [];
 
-  if (industryId) {
+  if (!allIndustries && industryId) {
     params.push(industryId);
     where.push(`al.industry_id = $${params.length}`);
   }
+  if (authOnly) {
+    where.push(`al.module = 'Auth' AND al.action IN ('Login','Logout')`);
+  }
   if (user) {
     params.push(`%${user}%`);
-    where.push(`al.user_name ILIKE $${params.length}`);
+    where.push(`(al.user_name ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
   }
   if (module) {
     params.push(`%${module}%`);
@@ -64,21 +71,29 @@ const getActivityLogReport = async (industryId, filters = {}) => {
   }
   if (search) {
     params.push(`%${search}%`);
-    where.push(`(al.action ILIKE $${params.length} OR al.detail ILIKE $${params.length} OR al.user_name ILIKE $${params.length})`);
+    where.push(`(al.action ILIKE $${params.length} OR al.detail ILIKE $${params.length} OR al.user_name ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
   }
   pushDateRange(params, where, 'al.created_at', date_from, date_to);
 
   const whereClause = where.join(' AND ');
 
-  const countRes = await pool.query(`SELECT COUNT(*) FROM activity_logs al WHERE ${whereClause}`, params);
+  const countRes = await pool.query(
+    `SELECT COUNT(*) FROM activity_logs al
+     LEFT JOIN users u ON u.id = al.user_id
+     WHERE ${whereClause}`,
+    params
+  );
   const total = parseInt(countRes.rows[0].count, 10);
 
   const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
   const dataParams = [...params, parseInt(limit, 10), offset];
 
   const { rows } = await pool.query(
-    `SELECT al.id, al.created_at, al.user_name, al.module, al.action, al.detail, al.ip_address
+    `SELECT al.id, al.created_at, al.user_name, u.email AS user_email, al.module, al.action, al.detail, al.ip_address,
+            al.industry_id, ind.name AS industry_name
      FROM activity_logs al
+     LEFT JOIN industries ind ON ind.id = al.industry_id
+     LEFT JOIN users u ON u.id = al.user_id
      WHERE ${whereClause}
      ORDER BY al.created_at DESC
      LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`,
@@ -92,6 +107,7 @@ const getActivityLogReport = async (industryId, filters = {}) => {
        COUNT(DISTINCT al.user_name) AS users_active,
        COUNT(DISTINCT al.module) AS module_count
      FROM activity_logs al
+     LEFT JOIN users u ON u.id = al.user_id
      WHERE ${whereClause}`,
     params
   );
@@ -663,6 +679,8 @@ const getSalesRepresentativeReport = async (industryId, filters = {}) => {
        COALESCE(r.return_count, 0) AS sales_returns,
        COALESCE(
          CASE
+           WHEN u.sales_commission_pct IS NOT NULL AND u.sales_commission_pct > 0
+             THEN ROUND(rs.total_sales * u.sales_commission_pct / 100)
            WHEN ca.commission_type ILIKE 'percentage' THEN ROUND(rs.total_sales * ca.commission_rate / 100)
            WHEN ca.commission_type ILIKE 'fixed'       THEN ca.commission_rate
            WHEN ca.commission_type ILIKE 'tiered' THEN
@@ -679,7 +697,7 @@ const getSalesRepresentativeReport = async (industryId, filters = {}) => {
        rs.avg_order
      FROM rep_sales rs
      LEFT JOIN LATERAL (
-       SELECT id FROM users WHERE full_name ILIKE rs.representative LIMIT 1
+          SELECT id, sales_commission_pct FROM users WHERE full_name ILIKE rs.representative LIMIT 1
      ) u ON true
      LEFT JOIN LATERAL (
        SELECT commission_type, commission_rate FROM sales_commission_agents

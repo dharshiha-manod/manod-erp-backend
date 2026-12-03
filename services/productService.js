@@ -781,7 +781,7 @@ const {
   const resolvedCategoryId = category_id || await resolveCategoryId(industryId, category);
   const resolvedSubCatId   = sub_category_id || await resolveCategoryId(industryId, sub_category);
  const resolvedSupplierId = default_supplier_id || await resolveSupplierId(default_supplier);
-const resolvedLocationId = business_location_id || await stockLocationService.getDefaultLocationId(pool);
+const resolvedLocationId = await stockLocationService.resolveLocationId(pool, industryId, business_location_id ?? business_location);
 const result = await pool.query(
     `INSERT INTO products (
        name, sku, barcode_type,
@@ -974,7 +974,7 @@ id,
   // even though the product list shows plenty of stock.
   if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
     try {
-      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      const locId = await stockLocationService.resolveLocationId(pool, industryId, business_location_id ?? business_location);
       await pool.query(
         `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
          VALUES ($1, $2, $3)
@@ -996,7 +996,7 @@ id,
   // even though the product list shows plenty of stock.
   if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
     try {
-      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      const locId = await stockLocationService.resolveLocationId(pool, industryId, business_location_id ?? business_location);
       await pool.query(
         `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
          VALUES ($1, $2, $3)
@@ -1018,7 +1018,7 @@ id,
   // even though the product list shows plenty of stock.
   if (opening_stock !== undefined && opening_stock !== null && opening_stock !== '' && !isNaN(opening_stock)) {
     try {
-      const locId = business_location_id || resolvedLocationId || await stockLocationService.getDefaultLocationId(pool);
+      const locId = await stockLocationService.resolveLocationId(pool, industryId, business_location_id ?? business_location);
       await pool.query(
         `INSERT INTO product_stock_by_location (product_id, location_id, quantity)
          VALUES ($1, $2, $3)

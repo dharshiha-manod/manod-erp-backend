@@ -135,6 +135,22 @@ const ensureSellSchema = async () => {
         );
       `);
     }
+    // sales_invoices.id is a UUID, so sell_payments.invoice_id must not be INTEGER
+    // (the FK-less fallback above creates it as INTEGER, which made every
+    // DELETE/INSERT with a UUID fail with "invalid input syntax for type integer").
+    await _runMigrationStep(
+      "sell_payments_invoice_id_to_text",
+      `DO $$
+       BEGIN
+         IF EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_name = 'sell_payments' AND column_name = 'invoice_id'
+             AND data_type = 'integer'
+         ) THEN
+           ALTER TABLE sell_payments ALTER COLUMN invoice_id TYPE VARCHAR(64) USING invoice_id::text;
+         END IF;
+       END $$;`
+    );
     await _runMigrationStep("idx_sell_payments_invoice_id", `CREATE INDEX IF NOT EXISTS idx_sell_payments_invoice_id ON sell_payments(invoice_id);`);
     sellSchemaReady = true;
   };
@@ -189,6 +205,13 @@ salesperson:      row.salesperson,
       discount:  Number(row.discount   || 0),
       tax:       Number(row.tax        || 0),
       lineTotal: Number(row.line_total || 0),
+      hsnCode:   row.hsn_code || null,
+      cgstRate:  Number(row.cgst_rate || 0),
+      sgstRate:  Number(row.sgst_rate || 0),
+      igstRate:  Number(row.igst_rate || 0),
+      cgstAmt:   Number(row.cgst_amt  || 0),
+      sgstAmt:   Number(row.sgst_amt  || 0),
+      igstAmt:   Number(row.igst_amt  || 0),
     };
   }
 
@@ -370,11 +393,45 @@ async function getInvoiceById(industryId, id) {
       [id, industryId]
     );
     if (!rows[0]) return null;
-    const paymentsRes = await q(
-      `SELECT * FROM sell_payments WHERE invoice_id = $1 ORDER BY paid_on DESC, id DESC`,
+      const paymentsRes = await q(
+      `SELECT * FROM sell_payments WHERE invoice_id::text = $1::text ORDER BY paid_on DESC, id DESC`,
       [id]
     );
-    return { ...mapInvoice({ ...rows[0], items: rows[0].items.map(mapItem) }), payments: paymentsRes.rows };
+    const invoiceOut = mapInvoice({ ...rows[0], items: rows[0].items.map(mapItem) });
+
+    // GST print data (read-only, never blocks invoice view)
+    const gst = { sellerGstin: null, sellerState: null, buyerGstin: null, buyerState: null, buyerAddress: null, isInterState: false };
+    try {
+      const taxCalcService = require('./taxCalcService');
+      const settings = await taxCalcService.getSettings(industryId);
+      gst.sellerGstin = settings.business_gstin || null;
+      gst.sellerState = settings.business_state || null;
+      if (invoiceOut.customerId) {
+        const c = await contactService.fetchContactById(industryId, invoiceOut.customerId);
+        if (c) {
+          gst.buyerGstin = c.gstin || c.tax_number || null;
+          gst.buyerState = c.state || null;
+          gst.buyerAddress = [c.address, c.city, c.state, c.zip].filter(Boolean).join(', ') || null;
+        }
+      }
+      gst.isInterState = !!gst.buyerState && !!gst.sellerState &&
+        gst.buyerState.trim().toLowerCase() !== gst.sellerState.trim().toLowerCase();
+
+      // HSN by SKU (invoice items don't store hsn_code at creation time)
+      const skus = invoiceOut.items.map(i => i.sku).filter(Boolean);
+      if (skus.length) {
+        const { rows: hs } = await q(
+          `SELECT sku, hsn_code FROM products WHERE industry_id = $1 AND sku = ANY($2::text[])`,
+          [industryId, skus]
+        );
+        const hsnBySku = {};
+        hs.forEach(h => { hsnBySku[h.sku] = h.hsn_code; });
+        invoiceOut.items = invoiceOut.items.map(i => ({ ...i, hsnCode: i.hsnCode || hsnBySku[i.sku] || null }));
+      }
+    } catch (gstErr) {
+      console.error('[getInvoiceById] GST print data warning:', gstErr.message);
+    }
+    return { ...invoiceOut, gst, payments: paymentsRes.rows };
   }
 
 // ── NEW CODE ──
@@ -463,7 +520,9 @@ const {
       [invoiceNo, invoiceDate || new Date(), dueDate, docType, docStatus,
       customer, customerId, customerType, warehouse, salesperson,
       salespersonEmployeeId, salespersonSource, resolvedAgentId,
-      paymentMethod, paymentTerms, paymentStatus, finalPaidAmount,
+      paymentMethod, paymentTerms,
+      finalPaidAmount <= 0 ? 'Unpaid' : (finalPaidAmount >= Number(grandTotal) - 0.009 ? 'Paid' : 'Partial'),
+      finalPaidAmount,
       subtotal, itemDiscountAmt, globalDiscount,
       taxAmt, shippingAmt, grandTotal,
       affectsStock, notes, industryId]
@@ -501,7 +560,7 @@ items.flatMap(it => {
   // ── Phase 1 GST split (additive — never blocks invoice creation) ──
       try {
         const taxCalcService = require('./taxCalcService');
-        const settings = await taxCalcService.getSettings();
+        const settings = await taxCalcService.getSettings(industryId);
         let buyerState = null;
       if (customerId) {
           const c = await contactService.fetchContactById(industryId, customerId);
@@ -513,7 +572,7 @@ items.flatMap(it => {
         );
         for (const row of insertedItems) {
           const rate = Number(row.tax) || 0;
-          const taxableValue = (Number(row.qty) || 1) * (Number(row.unit_price) || 0) * (1 - (Number(row.discount) || 0) / 100);
+          const taxableValue = (Number(row.qty) || 1) * (Number(row.unit_price) || 0) * (1 - (Number(row.discount) || 0) / 100) * (1 - (Number(globalDiscount) || 0) / 100);
           const split = taxCalcService.calculateGST(taxableValue, rate, buyerState, settings.business_state);
           await qc(
             `UPDATE sales_invoice_items SET cgst_rate=$1, sgst_rate=$2, igst_rate=$3,
@@ -552,7 +611,7 @@ items.flatMap(it => {
 let prows = [];
       if (pid && !isUUID(pid)) {
         try {
-          const result = await qc(`SELECT id, name, COALESCE(current_stock,0) AS current_stock FROM products WHERE id = $1`, [pid]);
+          const result = await qc(`SELECT id, name, COALESCE(current_stock,0) AS current_stock FROM products WHERE id = $1 AND industry_id = $2`, [pid, industryId]);
           prows = result.rows;
         } catch (dbErr) {
           console.error(`[createInvoice] stock lookup query failed for pid=${pid}:`, dbErr.message);
@@ -565,8 +624,8 @@ let prows = [];
     if (prows.length === 0 && it.product) {
         try {
           const result = await qc(
-            `SELECT id, name, COALESCE(current_stock,0) AS current_stock FROM products WHERE name = $1 LIMIT 1`,
-            [it.product]
+                   `SELECT id, name, COALESCE(current_stock,0) AS current_stock FROM products WHERE name = $1 AND industry_id = $2 LIMIT 1`,
+            [it.product, industryId]
           );
           prows = result.rows;
           if (prows.length > 0) pid = prows[0].id;
@@ -698,16 +757,31 @@ for (const { pid, qty } of resolved) {
     const fields = [];
     const params = [];
 
+    // Payment status is derived from the amount paid, so it never has to be set manually.
+    let autoPaymentStatus = data.paymentStatus;
+    if (data.paidAmount !== undefined && data.paidAmount !== null && data.paidAmount !== "") {
+      let totalForStatus = Number(data.grandTotal);
+      if (data.grandTotal === undefined || !Number.isFinite(totalForStatus)) {
+        const cur = await q(
+          `SELECT grand_total FROM sales_invoices WHERE id = $1 AND industry_id = $2`,
+          [id, industryId]
+        );
+        totalForStatus = Number(cur.rows[0]?.grand_total || 0);
+      }
+      const paidNow = Number(data.paidAmount) || 0;
+      autoPaymentStatus = paidNow <= 0 ? 'Unpaid' : (paidNow >= totalForStatus - 0.009 ? 'Paid' : 'Partial');
+    }
+
 const allowed = {
       doc_status:     data.docStatus,
-      payment_status: data.paymentStatus,
+      payment_status: autoPaymentStatus,
       payment_method: data.paymentMethod,
       paid_amount:    data.paidAmount,   // ← was missing entirely, this is why Due never updated
       customer_type:  data.customerType, // ← your Edit popup lets you change this too, wasn't saved either
       notes:          data.notes,
       salesperson:    data.salesperson,
       grand_total:    data.grandTotal,
-      agent_id:       data.agentId,
+      agent_id:       data.agentId === "" ? null : data.agentId, // "" = "— None —" in the Edit popup
     };
     for (const [col, val] of Object.entries(allowed)) {
       if (val !== undefined) {
@@ -803,7 +877,7 @@ async function deleteInvoice(industryId, id, userId, userName) {
       // resolve the real product by name instead of parseInt'ing a UUID.
       let prows = [];
       if (it.product) {
-        const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.product]);
+        const result = await q(`SELECT id FROM products WHERE name = $1 AND industry_id = $2 LIMIT 1`, [it.product, industryId]);
         prows = result.rows;
       }
       if (prows.length === 0) {
@@ -939,7 +1013,7 @@ async function createPOSSale(industryId, data, userId, userName) {
     for (const it of items) {
       const pid = parseInt(it.productId || it.id, 10);
       if (!pid || isNaN(pid)) continue;
-      const { rows: prows } = await q(`SELECT name FROM products WHERE id = $1`, [pid]);
+      const { rows: prows } = await q(`SELECT name FROM products WHERE id = $1 AND industry_id = $2`, [pid, industryId]);
       if (prows.length === 0) throw new Error(`Product not found (id: ${pid})`);
       const qty = it.qty || 1;
       const stockHere = await stockLocationService.stockAtLocation(db, pid, locId);
@@ -1021,7 +1095,7 @@ params.push(id, industryId);
       // resolve the real product by name instead of parseInt'ing a UUID.
       let prows = [];
       if (it.name) {
-        const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.name]);
+        const result = await q(`SELECT id FROM products WHERE name = $1 AND industry_id = $2 LIMIT 1`, [it.name, industryId]);
         prows = result.rows;
       }
       if (prows.length === 0) {
@@ -1264,7 +1338,7 @@ async function createReturn(industryId, data, userId, userName) {
       let prows = [];
       if (pid) {
         try {
-          const result = await q(`SELECT id FROM products WHERE id = $1`, [pid]);
+          const result = await q(`SELECT id FROM products WHERE id = $1 AND industry_id = $2`, [pid, industryId]);
           prows = result.rows;
         } catch (dbErr) {
           console.error(`[createReturn] stock lookup failed for pid=${pid}:`, dbErr.message);
@@ -1274,7 +1348,7 @@ async function createReturn(industryId, data, userId, userName) {
       // Fallback — match by product name if id lookup failed/missing
       if (prows.length === 0 && (it.product || it.name)) {
         try {
-          const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.product || it.name]);
+          const result = await q(`SELECT id FROM products WHERE name = $1 AND industry_id = $2 LIMIT 1`, [it.product || it.name, industryId]);
           prows = result.rows;
           if (prows.length > 0) pid = prows[0].id;
         } catch (dbErr) {
@@ -1288,8 +1362,8 @@ async function createReturn(industryId, data, userId, userName) {
       }
 
       await q(
-        `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2`,
-        [it.qty || 0, pid]
+        `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2 AND industry_id = $3`,
+        [it.qty || 0, pid, industryId]
       );
     }
   }
@@ -1340,11 +1414,11 @@ logAudit({
         }
         let prows = [];
         if (pid) {
-          const result = await q(`SELECT id FROM products WHERE id = $1`, [pid]);
+          const result = await q(`SELECT id FROM products WHERE id = $1 AND industry_id = $2`, [pid, industryId]);
           prows = result.rows;
         }
         if (prows.length === 0 && it.product) {
-          const result = await q(`SELECT id FROM products WHERE name = $1 LIMIT 1`, [it.product]);
+          const result = await q(`SELECT id FROM products WHERE name = $1 AND industry_id = $2 LIMIT 1`, [it.product, industryId]);
           prows = result.rows;
           if (prows.length > 0) pid = prows[0].id;
         }
@@ -1353,8 +1427,8 @@ logAudit({
           continue;
         }
         await q(
-          `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2`,
-          [it.qty || 0, pid]
+          `UPDATE products SET current_stock = COALESCE(current_stock,0) + $1, updated_at = NOW() WHERE id = $2 AND industry_id = $3`,
+          [it.qty || 0, pid, industryId]
         );
       }
     }

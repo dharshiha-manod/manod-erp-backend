@@ -107,7 +107,8 @@ const importContacts = async (req, res) => {
     res.status(200).json({ success: true, message: 'Import completed', ...result });
   } catch (err) {
     console.error('❌ Import Contacts Error:', err.message);
-    res.status(500).json({ success: false, error: 'Failed to import contacts' });
+    const status = err.message.startsWith('Too many rows') ? 400 : 500;
+    res.status(status).json({ success: false, error: status === 400 ? err.message : 'Failed to import contacts' });
   }
 };
 
@@ -118,6 +119,16 @@ const getAllGroups = async (req, res) => {
   } catch (err) {
     console.error('❌ Get Groups Error:', err.message);
     res.status(500).json({ success: false, error: 'Failed to fetch customer groups' });
+  }
+};
+
+const getPriceGroupOptions = async (req, res) => {
+  try {
+    const priceGroups = await contactService.fetchPriceGroupOptions(req.industryId);
+    res.status(200).json({ success: true, priceGroups });
+  } catch (err) {
+    console.error('❌ Get Price Group Options Error:', err.message);
+    res.status(500).json({ success: false, error: 'Failed to fetch selling price groups' });
   }
 };
 
@@ -151,7 +162,9 @@ const deleteGroup = async (req, res) => {
     res.status(200).json({ success: true, message: 'Customer group deleted', group });
   } catch (err) {
     console.error('❌ Delete Group Error:', err.message);
-    const status = err.message === 'Group not found' ? 404 : 500;
+    let status = 500;
+    if (err.message === 'Group not found') status = 404;
+    else if (err.message.startsWith('Cannot delete')) status = 409;
     res.status(status).json({ success: false, error: err.message || 'Failed to delete group' });
   }
 };
@@ -275,6 +288,7 @@ module.exports = {
   getStats,
   importContacts,
   getAllGroups,
+  getPriceGroupOptions,
   createGroup,
   updateGroup,
   deleteGroup,

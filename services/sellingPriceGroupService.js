@@ -55,9 +55,18 @@ const groupNameExists = async (industryId, name, excludeId = null) => {
   const result = await pool.query(q, p);
   return result.rows.length > 0;
 };
+const assertPercentage = (value) => {
+  const n = Number(value);
+  if (value === '' || value === null || Number.isNaN(n) || n < 0 || n > 100) {
+    throw new Error('Percentage must be a number between 0 and 100');
+  }
+  return n;
+};
+
 const createGroup = async (industryId, { name, description, percentage, type, is_default }) => {
   if (!name?.trim()) throw new Error('Group name is required');
   if (percentage === undefined || percentage === null || percentage === '') throw new Error('Percentage is required');
+  assertPercentage(percentage);
   if (await groupNameExists(industryId, name)) throw new Error('Group name already exists');
 
   const client = await pool.connect();
@@ -97,6 +106,7 @@ const updateGroup = async (id, industryId, { name, description, percentage, type
   const existing = await fetchGroupById(id, industryId);
   if (!existing) throw new Error('Selling price group not found');
   if (name && await groupNameExists(industryId, name, id)) throw new Error('Group name already in use');
+  if (percentage !== undefined) assertPercentage(percentage);
 
   const client = await pool.connect();
   try {
@@ -144,6 +154,20 @@ const deleteGroup = async (id, industryId) => {
   );
   if (inUse.rows.length > 0) {
     throw new Error('Cannot delete: this price group is assigned to one or more products');
+  }
+
+  // Block delete if a Customer Group is linked to it
+  const linked = await pool.query(
+    'SELECT id FROM customer_groups WHERE selling_price_group_id = $1 LIMIT 1',
+    [id]
+  );
+  if (linked.rows.length > 0) {
+    throw new Error('Cannot delete: this price group is linked to one or more Customer Groups');
+  }
+
+  const target = await fetchGroupById(id, industryId);
+  if (target?.is_default) {
+    throw new Error('Cannot delete the default price group. Set another group as default first');
   }
 
   const result = await pool.query(

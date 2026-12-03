@@ -147,6 +147,25 @@ const generateContactId = async (industryId, contactType) => {
   return candidate;
 };
 
+// ── Helper: validate a customer-group id against THIS industry ───────────────
+const resolveGroupId = async (industryId, groupId, contactType, client = pool) => {
+  if (!groupId) return null;
+  if (normalizeType(contactType) === 'Suppliers') return null;
+  const r = await client.query(
+    `SELECT id FROM customer_groups WHERE id = $1 AND industry_id = $2`,
+    [groupId, industryId]
+  );
+  if (r.rows.length === 0) throw new Error('Selected Customer Group does not exist in this industry');
+  return r.rows[0].id;
+};
+
+// Live dues (stored contacts.total_purchase_due is never updated)
+const LIVE_DUE_SQL = `
+  COALESCE((SELECT SUM(p.payment_due) FROM purchases p
+            WHERE p.supplier_id = c.id AND p.industry_id = c.industry_id), 0) AS total_purchase_due,
+  COALESCE((SELECT SUM(pr.payment_due) FROM purchase_returns pr
+            WHERE pr.supplier_id = c.id AND pr.industry_id = c.industry_id), 0) AS total_purchase_return_due`;
+
 // ── Fetch all contacts (filterable) ──────────────────────────────────────────
 const fetchAllContacts = async (industryId, filters = {}) => {
   await ensureContactSchema();
@@ -158,22 +177,17 @@ const fetchAllContacts = async (industryId, filters = {}) => {
 
   const normalizedType = normalizeType(contactType);
 
-  let query = `
-    SELECT c.*, cg.name AS customer_group_name
-    FROM contacts c
-    LEFT JOIN customer_groups cg ON cg.id = c.customer_group_id
-    WHERE c.industry_id = $1
-  `;
   const params = [industryId];
+  let where = `WHERE c.industry_id = $1`;
 
   if (normalizedType) {
     params.push(normalizedType);
-    query += ` AND (c.contact_type = $${params.length} OR c.contact_type = 'Both')`;
+    where += ` AND (c.contact_type = $${params.length} OR c.contact_type = 'Both')`;
   }
   if (search) {
     params.push(`%${search}%`);
     const n = params.length;
-    query += ` AND (
+    where += ` AND (
       LOWER(c.contact_name) LIKE LOWER($${n}) OR
       LOWER(c.business_name) LIKE LOWER($${n}) OR
       LOWER(c.email) LIKE LOWER($${n}) OR
@@ -183,43 +197,42 @@ const fetchAllContacts = async (industryId, filters = {}) => {
   }
   if (mobile) {
     params.push(`%${mobile}%`);
-    query += ` AND c.phone LIKE $${params.length}`;
+    where += ` AND c.phone LIKE $${params.length}`;
   }
   if (city) {
     params.push(`%${city}%`);
-    query += ` AND (LOWER(c.city) LIKE LOWER($${params.length}) OR LOWER(c.address) LIKE LOWER($${params.length}))`;
+    where += ` AND (LOWER(c.city) LIKE LOWER($${params.length}) OR LOWER(c.address) LIKE LOWER($${params.length}))`;
   }
   if (payTerm) {
     params.push(payTerm);
-    query += ` AND c.pay_term = $${params.length}`;
+    where += ` AND c.pay_term = $${params.length}`;
   }
   if (customerGroupId) {
     params.push(customerGroupId);
-    query += ` AND c.customer_group_id = $${params.length}`;
+    where += ` AND c.customer_group_id = $${params.length}`;
   }
   if (dateFrom) {
     params.push(dateFrom);
-    query += ` AND c.created_at >= $${params.length}`;
+    where += ` AND c.created_at >= $${params.length}`;
   }
   if (dateTo) {
     params.push(dateTo + ' 23:59:59');
-    query += ` AND c.created_at <= $${params.length}`;
+    where += ` AND c.created_at <= $${params.length}`;
   }
 
-  const countQuery = query.replace(
-    /SELECT c\.\*, cg\.name AS customer_group_name/,
-    'SELECT COUNT(*)'
-  );
-  const countResult = await pool.query(countQuery, params);
+  const countResult = await pool.query(`SELECT COUNT(*) FROM contacts c ${where}`, params);
   const total = parseInt(countResult.rows[0].count, 10);
 
-  query += ` ORDER BY c.created_at DESC`;
-  params.push(limit);
-  query += ` LIMIT $${params.length}`;
-  params.push(offset);
-  query += ` OFFSET $${params.length}`;
-
-  const result = await pool.query(query, params);
+  const dataParams = [...params, limit, offset];
+  const result = await pool.query(
+    `SELECT c.*, cg.name AS customer_group_name, ${LIVE_DUE_SQL}
+     FROM contacts c
+     LEFT JOIN customer_groups cg ON cg.id = c.customer_group_id
+     ${where}
+     ORDER BY c.created_at DESC, c.id DESC
+     LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`,
+    dataParams
+  );
   return { rows: result.rows, total };
 };
 
@@ -280,6 +293,12 @@ const createContact = async (industryId, data) => {
 
   const contactName = buildName(data);
 
+  if (data.contactId && String(data.contactId).trim()) {
+    const dup = await pool.query(`SELECT 1 FROM contacts WHERE contact_id = $1 LIMIT 1`, [contactId]);
+    if (dup.rows.length) throw new Error(`Contact ID "${contactId}" already exists`);
+  }
+  const groupId = await resolveGroupId(industryId, data.customerGroupId, contactType);
+
   const result = await pool.query(
     `INSERT INTO contacts (
       contact_type, contact_id, is_individual, prefix,
@@ -322,7 +341,7 @@ const createContact = async (industryId, data) => {
       data.state || null,
       data.country || null,
       data.zip || null,
-      data.customerGroupId || null,
+      groupId,
       industryId,
     ]
   );
@@ -344,77 +363,62 @@ const createContact = async (industryId, data) => {
 };
 
 // ── Update contact ────────────────────────────────────────────────────────────
+// FIXED: a field that is SENT (even empty) is written; a field NOT sent keeps its value.
 const updateContact = async (industryId, id, data) => {
   await ensureContactSchema();
   const existing = await fetchContactById(industryId, id);
   if (!existing) throw new Error('Contact not found');
 
-  const merged = {
-    is_individual: existing.is_individual,
-    prefix: existing.prefix,
-    first_name: existing.first_name,
-    middle_name: existing.middle_name,
-    last_name: existing.last_name,
-    business_name: existing.business_name,
-    mobile: existing.phone,
-    ...data,
+  const has = (k) => data[k] !== undefined;
+  const text = (k, cur) => (has(k) ? (String(data[k] ?? '').trim() || null) : cur);
+  const num = (k, cur) => (has(k) ? (parseFloat(data[k]) || 0) : cur);
+
+  const mobile = has('mobile') || has('phone')
+    ? String(data.mobile ?? data.phone ?? '').trim()
+    : existing.phone;
+  if (!mobile) throw new Error('Mobile number is required');
+
+  const contactType = data.contactType ? normalizeType(data.contactType) : existing.contact_type;
+  const isIndividual = has('individual') ? data.individual !== false && data.individual !== 'false' : existing.is_individual;
+
+  const next = {
+    prefix:        text('prefix', existing.prefix),
+    first_name:    text('firstName', existing.first_name),
+    middle_name:   text('middleName', existing.middle_name),
+    last_name:     text('lastName', existing.last_name),
+    business_name: text('businessName', existing.business_name),
   };
-  const contactName = buildName(merged);
+
+  const contactName = buildName({
+    is_individual: isIndividual,
+    prefix: next.prefix, first_name: next.first_name, middle_name: next.middle_name,
+    last_name: next.last_name, business_name: next.business_name, mobile,
+  });
+
+  const groupId = has('customerGroupId')
+    ? await resolveGroupId(industryId, data.customerGroupId, contactType)
+    : (normalizeType(contactType) === 'Suppliers' ? null : existing.customer_group_id);
 
   const result = await pool.query(
     `UPDATE contacts SET
-      contact_type      = COALESCE($1,  contact_type),
-      is_individual     = COALESCE($2,  is_individual),
-      prefix            = COALESCE($3,  prefix),
-      first_name        = COALESCE($4,  first_name),
-      middle_name       = COALESCE($5,  middle_name),
-      last_name         = COALESCE($6,  last_name),
-      business_name     = COALESCE($7,  business_name),
-      contact_name      = $8,
-      phone             = COALESCE($9,  phone),
-      alt_phone         = COALESCE($10, alt_phone),
-      landline          = COALESCE($11, landline),
-      email             = COALESCE($12, email),
-      assigned_to       = COALESCE($13, assigned_to),
-      tax_number        = COALESCE($14, tax_number),
-      pay_term          = COALESCE($15, pay_term),
-      credit_limit      = COALESCE($16, credit_limit),
-      opening_balance   = COALESCE($17, opening_balance),
-      address           = COALESCE($18, address),
-      city              = COALESCE($19, city),
-      state             = COALESCE($20, state),
-      country           = COALESCE($21, country),
-      zip               = COALESCE($22, zip),
-      customer_group_id = COALESCE($23, customer_group_id),
-      updated_at        = CURRENT_TIMESTAMP
+      contact_type = $1, is_individual = $2, prefix = $3, first_name = $4,
+      middle_name = $5, last_name = $6, business_name = $7, contact_name = $8,
+      phone = $9, alt_phone = $10, landline = $11, email = $12, assigned_to = $13,
+      tax_number = $14, pay_term = $15, credit_limit = $16, opening_balance = $17,
+      address = $18, city = $19, state = $20, country = $21, zip = $22,
+      customer_group_id = $23, updated_at = CURRENT_TIMESTAMP
      WHERE id = $24 AND industry_id = $25
      RETURNING *`,
     [
-      data.contactType ? normalizeType(data.contactType) : null,
-      data.individual !== undefined ? data.individual : null,
-      data.prefix     || null,
-      data.firstName  || null,
-      data.middleName || null,
-      data.lastName   || null,
-      data.businessName || null,
-      contactName,
-      data.mobile || data.phone || null,
-      data.altPhone   || null,
-      data.landline   || null,
-      data.email      || null,
-      data.assignedTo || null,
-      data.taxNumber  || null,
-      data.payTerm    || null,
-      data.creditLimit    !== undefined ? parseFloat(data.creditLimit)    : null,
-      data.openingBalance !== undefined ? parseFloat(data.openingBalance) : null,
-      data.address  || null,
-      data.city     || null,
-      data.state    || null,
-      data.country  || null,
-      data.zip      || null,
-      data.customerGroupId || null,
-      id,
-      industryId,
+      contactType, isIndividual, next.prefix, next.first_name, next.middle_name,
+      next.last_name, next.business_name, contactName, mobile,
+      text('altPhone', existing.alt_phone), text('landline', existing.landline),
+      text('email', existing.email), text('assignedTo', existing.assigned_to),
+      text('taxNumber', existing.tax_number), text('payTerm', existing.pay_term),
+      num('creditLimit', existing.credit_limit), num('openingBalance', existing.opening_balance),
+      text('address', existing.address), text('city', existing.city), text('state', existing.state),
+      text('country', existing.country), text('zip', existing.zip),
+      groupId, id, industryId,
     ]
   );
 
@@ -429,7 +433,6 @@ const updateContact = async (industryId, id, data) => {
       }
     }
   }
-
   return result.rows[0];
 };
 
@@ -445,72 +448,125 @@ const deleteContact = async (industryId, id) => {
 
 // ── Dashboard stats ───────────────────────────────────────────────────────────
 const getContactStats = async (industryId) => {
-  const [suppliers, customers, purchaseDue, groups] = await Promise.all([
-    pool.query(`SELECT COUNT(*) FROM contacts WHERE contact_type IN ('Suppliers','Both') AND industry_id = $1`, [industryId]),
-    pool.query(`SELECT COUNT(*) FROM contacts WHERE contact_type IN ('Customers','Both') AND industry_id = $1`, [industryId]),
-    pool.query(`SELECT COALESCE(SUM(total_purchase_due),0) AS total FROM contacts WHERE industry_id = $1`, [industryId]),
+  const [counts, purchaseDue, returnDue, groups] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE contact_type IN ('Suppliers','Both'))  AS suppliers,
+         COUNT(*) FILTER (WHERE contact_type IN ('Customers','Both'))  AS customers,
+         COUNT(*) FILTER (WHERE contact_type IN ('Customers','Both') AND customer_group_id IS NULL) AS ungrouped,
+         COALESCE(SUM(advance_balance) FILTER (WHERE contact_type IN ('Customers','Both')), 0) AS customer_advance
+       FROM contacts WHERE industry_id = $1`, [industryId]),
+    pool.query(`SELECT COALESCE(SUM(payment_due),0) AS total FROM purchases WHERE industry_id = $1`, [industryId]),
+    pool.query(`SELECT COALESCE(SUM(payment_due),0) AS total FROM purchase_returns WHERE industry_id = $1`, [industryId]),
     pool.query(`SELECT COUNT(*) FROM customer_groups WHERE industry_id = $1`, [industryId]),
   ]);
-
+  const c = counts.rows[0];
   return {
-    totalSuppliers:      parseInt(suppliers.rows[0].count, 10),
-    totalCustomers:      parseInt(customers.rows[0].count, 10),
-    totalPurchaseDue:    parseFloat(purchaseDue.rows[0].total) || 0,
-    totalCustomerGroups: parseInt(groups.rows[0].count, 10),
+    totalSuppliers:         parseInt(c.suppliers, 10),
+    totalCustomers:         parseInt(c.customers, 10),
+    customersWithoutGroup:  parseInt(c.ungrouped, 10),
+    totalCustomerAdvance:   parseFloat(c.customer_advance) || 0,
+    totalPurchaseDue:       parseFloat(purchaseDue.rows[0].total) || 0,
+    totalPurchaseReturnDue: parseFloat(returnDue.rows[0].total) || 0,
+    totalCustomerGroups:    parseInt(groups.rows[0].count, 10),
   };
 };
 
 // ── Bulk import contacts ──────────────────────────────────────────────────────
+const IMPORT_MAX_ROWS = 2000;
 const bulkImportContacts = async (industryId, rows) => {
-  const created = [];
-  const errors  = [];
+  await ensureContactSchema();
+  if (rows.length > IMPORT_MAX_ROWS) {
+    throw new Error(`Too many rows (${rows.length}). Maximum ${IMPORT_MAX_ROWS} per import — split the file.`);
+  }
+
+  const typeMap = { '1': 'Customers', '2': 'Suppliers', '3': 'Both' };
+  const clean = (v) => String(v ?? '').trim();
+
+  const groupRows = await pool.query(`SELECT id, name FROM customer_groups WHERE industry_id = $1`, [industryId]);
+  const groupByName = new Map(groupRows.rows.map((g) => [g.name.trim().toLowerCase(), g.id]));
+
+  const existing = await pool.query(`SELECT phone, contact_type FROM contacts WHERE industry_id = $1`, [industryId]);
+  const seen = new Set();
+  const sig = (type, mobile) => `${type === 'Both' ? 'Customers' : type}|${mobile}`;
+  for (const r of existing.rows) {
+    if (!r.phone) continue;
+    seen.add(sig(r.contact_type, r.phone));
+    if (r.contact_type === 'Both') seen.add(sig('Suppliers', r.phone));
+  }
+
+  const created = [], skipped = [], errors = [];
 
   for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
+    const r = rows[i] || {};
+    const rowNo = i + 2; // matches the row number in Excel (row 1 = header)
     try {
-      if (!r.mobile) throw new Error('Mobile is required');
-      const typeMap = { '1': 'Customers', '2': 'Suppliers', '3': 'Both' };
-      const rawType = String(r.contactType || '').trim();
-      const contactType = typeMap[rawType] || normalizeType(rawType) || 'Suppliers';
-      console.log(`Row ${i + 1}: rawType="${rawType}" → contactType="${contactType}"`);
+      const mobile = clean(r.mobile);
+      if (!mobile) throw new Error('Mobile is required');
+
+      const rawType = clean(r.contactType);
+      const contactType = typeMap[rawType] || (['customer','customers','supplier','suppliers','both'].includes(rawType.toLowerCase()) ? normalizeType(rawType) : null);
+      if (!contactType) throw new Error(`Invalid Contact type "${rawType}" — use 1 (Customer), 2 (Supplier) or 3 (Both)`);
+
+      const firstName = clean(r.firstName);
+      const businessName = clean(r.businessName);
+      if (!firstName && !businessName) throw new Error('First Name (or Business name) is required');
+
+      const key = sig(contactType, mobile);
+      const keys = contactType === 'Both' ? [sig('Customers', mobile), sig('Suppliers', mobile)] : [key];
+      if (keys.some((k) => seen.has(k))) {
+        skipped.push({ row: rowNo, reason: `Duplicate — mobile ${mobile} already exists as ${contactType === 'Both' ? 'a contact' : contactType.slice(0, -1).toLowerCase()}` });
+        continue;
+      }
+
+      let customerGroupId = null;
+      const groupName = clean(r.customerGroupName);
+      if (groupName && contactType !== 'Suppliers') {
+        customerGroupId = groupByName.get(groupName.toLowerCase());
+        if (!customerGroupId) throw new Error(`Customer group "${groupName}" not found in this industry — create it first`);
+      }
+
+      let payTerm = '';
+      const ptNum = clean(r.payTermNumber);
+      if (ptNum) {
+        if (!/^\d+$/.test(ptNum)) throw new Error(`Pay term number "${ptNum}" must be a whole number`);
+        const unit = clean(r.payTermType).toLowerCase().startsWith('month') ? 'months' : 'days';
+        payTerm = `${ptNum} ${unit}`;
+      }
+
+      const ob = clean(r.openingBalance);
+      if (ob && isNaN(Number(ob))) throw new Error(`Opening balance "${ob}" is not a number`);
+
+      const address = [clean(r.addressLine1), clean(r.addressLine2)].filter(Boolean).join(', ');
 
       const contact = await createContact(industryId, {
-        contactType,
-        individual: !r.businessName,
-        prefix: r.prefix,
-        firstName: r.firstName,
-        middleName: r.middleName,
-        lastName: r.lastName,
-        businessName: r.businessName,
-        taxNumber: r.taxNumber,
-        email: r.email,
-        mobile: r.mobile,
-        altPhone: r.altPhone,
-        city: r.city,
-        state: r.state,
-        country: r.country,
-        address: r.addressLine1,
-        zip: r.zip,
-        contactId: r.contactId,
-        payTerm: r.payTermNumber ? `${r.payTermNumber} ${r.payTermType || 'days'}` : '',
-        openingBalance: r.openingBalance,
+        contactType, individual: !businessName,
+        prefix: clean(r.prefix), firstName, middleName: clean(r.middleName), lastName: clean(r.lastName),
+        businessName, taxNumber: clean(r.taxNumber), email: clean(r.email), mobile,
+        altPhone: clean(r.altPhone), city: clean(r.city), state: clean(r.state), country: clean(r.country),
+        address, zip: clean(r.zip), contactId: clean(r.contactId), payTerm, openingBalance: ob, customerGroupId,
       });
+      keys.forEach((k) => seen.add(k));
       created.push(contact);
     } catch (err) {
-      errors.push({ row: i + 1, error: err.message });
+      errors.push({ row: rowNo, error: err.message });
     }
   }
 
-  return { created: created.length, failed: errors.length, errors };
+  return { total: rows.length, created: created.length, skipped: skipped.length, failed: errors.length, skippedRows: skipped, errors };
 };
 
 // ── Customer Groups CRUD ──────────────────────────────────────────────────────
 const fetchAllGroups = async (industryId) => {
   await ensureContactSchema();
   const result = await pool.query(
-    `SELECT cg.*, spg.name AS selling_price_group_name
+    `SELECT cg.*, spg.name AS selling_price_group_name,
+            spg.type AS selling_price_group_type, spg.percentage AS selling_price_group_percentage,
+            (SELECT COUNT(*) FROM contacts c
+              WHERE c.customer_group_id = cg.id AND c.industry_id = cg.industry_id)::int AS customer_count
      FROM customer_groups cg
-     LEFT JOIN selling_price_groups spg ON spg.id = cg.selling_price_group_id
+     LEFT JOIN selling_price_groups spg
+            ON spg.id = cg.selling_price_group_id AND spg.industry_id = cg.industry_id
      WHERE cg.industry_id = $1
      ORDER BY cg.name`,
     [industryId]
@@ -518,19 +574,66 @@ const fetchAllGroups = async (industryId) => {
   return result.rows;
 };
 
+const fetchPriceGroupOptions = async (industryId) => {
+  const result = await pool.query(
+    `SELECT id, name, type, percentage, is_default
+     FROM selling_price_groups WHERE industry_id = $1
+     ORDER BY is_default DESC, name ASC`,
+    [industryId]
+  );
+  return result.rows;
+};
+
+const assertGroupInput = async (industryId, data, excludeId = null) => {
+  const name = String(data.name || '').trim();
+  if (!name) throw new Error('Customer Group Name is required');
+
+  const params = [industryId, name];
+  let q = `SELECT 1 FROM customer_groups WHERE industry_id = $1 AND LOWER(TRIM(name)) = LOWER($2)`;
+  if (excludeId) { params.push(excludeId); q += ` AND id <> $3`; }
+  if ((await pool.query(q, params)).rows.length) {
+    throw new Error('A Customer Group with this name already exists');
+  }
+
+  const spgId = data.sellingPriceGroupId || null;
+  if (spgId) {
+    const ok = await pool.query(
+      `SELECT 1 FROM selling_price_groups WHERE id = $1 AND industry_id = $2`, [spgId, industryId]
+    );
+    if (!ok.rows.length) throw new Error('Selected Selling Price Group does not exist in this industry');
+  }
+  return { name, spgId, description: String(data.description || '').trim() || null };
+};
+
+// If the form sent a brand-new price rule (type + percentage), create a Selling
+// Price Group for it on the fly and return its id. Otherwise return the id given.
+const resolveSpgId = async (industryId, groupName, data, spgId) => {
+  const rule = data.newPriceRule;
+  if (!rule) return spgId;
+  const pct = Number(rule.percentage);
+  if (rule.percentage === '' || rule.percentage === undefined || Number.isNaN(pct) || pct < 0 || pct > 100) {
+    throw new Error('Percentage must be a number between 0 and 100');
+  }
+  const spgService = require('./sellingPriceGroupService');
+  const created = await spgService.createGroup(industryId, {
+    name: groupName,
+    description: `Auto-created for Customer Group "${groupName}"`,
+    percentage: pct,
+    type: rule.type === 'Markup' ? 'Markup' : 'Discount',
+    is_default: false,
+  });
+  return created.id;
+};
+
 const createGroup = async (industryId, data) => {
   await ensureContactSchema();
-  if (!data.name || !data.name.trim()) throw new Error('Customer Group Name is required');
+  const { name, spgId: pickedSpgId, description } = await assertGroupInput(industryId, data);
+  const spgId = await resolveSpgId(industryId, name, data, pickedSpgId);
   try {
     const result = await pool.query(
       `INSERT INTO customer_groups (name, selling_price_group_id, description, industry_id)
        VALUES ($1,$2,$3,$4) RETURNING *`,
-      [
-        data.name.trim(),
-        data.sellingPriceGroupId || null,
-        data.description || null,
-        industryId,
-      ]
+      [name, spgId, description, industryId]
     );
     return result.rows[0];
   } catch (err) {
@@ -541,19 +644,13 @@ const createGroup = async (industryId, data) => {
 
 const updateGroup = async (industryId, id, data) => {
   await ensureContactSchema();
-  if (!data.name || !data.name.trim()) throw new Error('Customer Group Name is required');
+  const { name, spgId: pickedSpgId, description } = await assertGroupInput(industryId, data, id);
+  const spgId = await resolveSpgId(industryId, name, data, pickedSpgId);
   try {
     const result = await pool.query(
-      `UPDATE customer_groups SET
-        name = $1, selling_price_group_id = $2, description = $3
+      `UPDATE customer_groups SET name = $1, selling_price_group_id = $2, description = $3
        WHERE id = $4 AND industry_id = $5 RETURNING *`,
-      [
-        data.name.trim(),
-        data.sellingPriceGroupId || null,
-        data.description || null,
-        id,
-        industryId,
-      ]
+      [name, spgId, description, id, industryId]
     );
     if (result.rows.length === 0) throw new Error('Group not found');
     return result.rows[0];
@@ -582,6 +679,13 @@ const fetchCustomerPricingInfo = async (industryId, contactId) => {
 };
 
 const deleteGroup = async (industryId, id) => {
+  const inUse = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM contacts WHERE customer_group_id = $1 AND industry_id = $2`,
+    [id, industryId]
+  );
+  if (inUse.rows[0].n > 0) {
+    throw new Error(`Cannot delete — ${inUse.rows[0].n} customer(s) still use this group. Move them to another group first.`);
+  }
   const result = await pool.query(
     `DELETE FROM customer_groups WHERE id = $1 AND industry_id = $2 RETURNING id, name`,
     [id, industryId]
@@ -638,9 +742,10 @@ module.exports = {
   getContactStats,
   bulkImportContacts,
   fetchAllGroups,
+  fetchPriceGroupOptions,
   createGroup,
   updateGroup,
   deleteGroup,
   adjustAdvanceBalance,
   findOrCreateSupplierByName,
-};  
+};

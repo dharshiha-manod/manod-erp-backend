@@ -61,15 +61,11 @@ const getAllAgents = async (req, res) => {
     const result = await pool.query(query, params);
 
     // Calculate commission for each agent
-    const agentsWithCommission = await Promise.all(
+    // lite=1 → plain agent list (used by Sale dropdowns): skips the per-agent commission calculation
+    const agentsWithCommission = req.query.lite === '1' ? result.rows : await Promise.all(
       result.rows.map(async (agent) => {
         const commission = await calculateAgentCommission(agent.id, agent.commission_type, agent.commission_rate, industryId);
-        return {
-          ...agent,
-          salesThisMonth: commission.salesThisMonth,
-          totalEarned: commission.totalEarned,
-          commissionCalculated: true
-        };
+        return { ...agent, ...commission, commissionCalculated: true };
       })
     );
     res.status(200).json({
@@ -144,6 +140,9 @@ const createAgent = async (req, res) => {
     }
     if (commission_rate === undefined || commission_rate === null || commission_rate < 0) {
       return res.status(400).json({ success: false, error: 'Commission rate must be >= 0' });
+    }
+    if (commission_type === 'Percentage' && parseFloat(commission_rate) > 100) {
+      return res.status(400).json({ success: false, error: 'Percentage commission cannot exceed 100%' });
     }
 
     // Check if email already exists within this industry
@@ -271,10 +270,37 @@ const updateAgent = async (req, res) => {
 };
 
 // ── DELETE AGENT ──
+// An agent that already has invoices or commission payments is NEVER hard-deleted
+// (that would orphan invoices / lose payment history) — it is set to Inactive instead.
 const deleteAgent = async (req, res) => {
   try {
+    await ensureAgentSchema();
     const { id } = req.params;
     const industryId = req.industryId;
+
+    const used = await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM sales_invoices WHERE agent_id = $1 AND industry_id = $2) AS inv,
+         (SELECT COUNT(*) FROM agent_commission_payments WHERE agent_id = $1 AND industry_id = $2) AS pay`,
+      [id, industryId]
+    );
+
+    if (parseInt(used.rows[0].inv, 10) > 0 || parseInt(used.rows[0].pay, 10) > 0) {
+      const soft = await pool.query(
+        `UPDATE sales_commission_agents SET status = 'Inactive', updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND industry_id = $2 RETURNING id, name, email, status`,
+        [id, industryId]
+      );
+      if (soft.rows.length === 0) {
+        return res.status(404).json({ success: false, error: 'Agent not found' });
+      }
+      return res.status(200).json({
+        success: true,
+        softDeleted: true,
+        message: 'This agent has invoices / commission records, so the agent was set to Inactive instead of deleted (history is preserved).',
+        agent: soft.rows[0]
+      });
+    }
 
     const result = await pool.query(
       'DELETE FROM sales_commission_agents WHERE id = $1 AND industry_id = $2 RETURNING id, name, email',
@@ -302,35 +328,19 @@ const getDashboardStats = async (req, res) => {
   try {
     const industryId = req.industryId;
 
-    // Total agents
     const totalResult = await pool.query(
       'SELECT COUNT(*) as count FROM sales_commission_agents WHERE industry_id = $1',
       [industryId]
     );
     const totalAgents = parseInt(totalResult.rows[0].count);
 
-    // Active agents
     const activeResult = await pool.query(
       "SELECT COUNT(*) as count FROM sales_commission_agents WHERE status = 'Active' AND industry_id = $1",
       [industryId]
     );
     const activeAgents = parseInt(activeResult.rows[0].count);
 
-    // Total sales this month, across agent-linked invoices only, in this industry
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-
-    const salesResult = await pool.query(
-      `SELECT COALESCE(SUM(grand_total), 0) as total
-       FROM sales_invoices
-       WHERE agent_id IS NOT NULL AND industry_id = $1 AND invoice_date >= $2`,
-      [industryId, startOfMonth.toISOString().split('T')[0]]
-    );
-    const totalSalesThisMonth = parseFloat(salesResult.rows[0].total);
-
-    // Average commission rate — Percentage-type agents only.
-    // Fixed-type agents store a rupee amount in commission_rate, not a
-    // percentage, so mixing them in skews the average wildly.
+    // Average rate — Percentage-type agents only (Fixed stores ₹, Tiered has no single rate)
     const avgResult = await pool.query(
       `SELECT AVG(commission_rate) as avg
        FROM sales_commission_agents
@@ -339,17 +349,18 @@ const getDashboardStats = async (req, res) => {
     );
     const avgCommissionRate = parseFloat(avgResult.rows[0].avg || 0).toFixed(1);
 
-    // Get all agents with calculated commissions
     const agentsResult = await pool.query(
       `SELECT id, commission_type, commission_rate
        FROM sales_commission_agents WHERE industry_id = $1`,
       [industryId]
     );
 
-    let totalEarnedByAllAgents = 0;
+    let salesThisMonth = 0, totalEarned = 0, totalPaid = 0;
     for (const agent of agentsResult.rows) {
-      const commission = await calculateAgentCommission(agent.id, agent.commission_type, agent.commission_rate, industryId);
-      totalEarnedByAllAgents += commission.totalEarned;
+      const c = await calculateAgentCommission(agent.id, agent.commission_type, agent.commission_rate, industryId);
+      salesThisMonth += c.salesThisMonth;
+      totalEarned += c.totalEarned;
+      totalPaid += c.paid;
     }
 
     res.status(200).json({
@@ -357,9 +368,11 @@ const getDashboardStats = async (req, res) => {
       stats: {
         totalAgents,
         activeAgents,
-        totalSalesThisMonth: Math.round(totalSalesThisMonth),
+        totalSalesThisMonth: Math.round(salesThisMonth),
         averageCommissionRate: parseFloat(avgCommissionRate),
-        totalEarnedByAllAgents: Math.round(totalEarnedByAllAgents)
+        totalEarnedByAllAgents: round2(totalEarned),
+        totalPaid: round2(totalPaid),
+        totalBalance: round2(totalEarned - totalPaid)
       }
     });
   } catch (err) {
@@ -367,45 +380,236 @@ const getDashboardStats = async (req, res) => {
     res.status(500).json({ success: false, error: 'Failed to fetch statistics' });
   }
 };
-// ── HELPER: Calculate commission for an agent ──
+// ══════════════════════════════════════════════════════════════════
+// COMMISSION ENGINE
+// Rules (single source of truth — list, stats and statement all use it):
+//  • Only SUBMITTED invoices linked to the agent count (Draft / Cancelled ignored)
+//  • Each invoice's value is reduced by its COMPLETED sales returns
+//  • Percentage → rate % of the invoice's net value
+//    Fixed      → rate (₹) per invoice that still has net value
+//    Tiered     → per calendar month: up to ₹1,00,000 = 2%, up to ₹5,00,000 = 4%, above = 6%
+//  • Balance payable = total earned − commission payments recorded
+// ══════════════════════════════════════════════════════════════════
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const tierPct = (monthNet) => (monthNet <= 100000 ? 2 : monthNet <= 500000 ? 4 : 6);
+const monthKeyOf = (d) => {
+  const x = new Date(d);
+  if (isNaN(x)) return '0000-00';
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}`;
+};
+
+let _agentSchemaReady = false;
+async function ensureAgentSchema() {
+  if (_agentSchemaReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS agent_commission_payments (
+      id          SERIAL PRIMARY KEY,
+      industry_id INTEGER NOT NULL,
+      agent_id    INTEGER NOT NULL,
+      amount      NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+      paid_date   DATE NOT NULL DEFAULT CURRENT_DATE,
+      method      VARCHAR(30),
+      note        TEXT,
+      created_by  VARCHAR(255),
+      created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_agent_comm_pay_agent ON agent_commission_payments(agent_id)`);
+  _agentSchemaReady = true;
+}
+
+async function buildAgentLedger(agent, industryId) {
+  await ensureAgentSchema();
+  const rate = Number(agent.commission_rate) || 0;
+  const type = agent.commission_type;
+
+  const invRes = await pool.query(
+    `SELECT si.id, si.invoice_no, si.invoice_date, si.customer, si.grand_total,
+            si.paid_amount, si.payment_status,
+            COALESCE(ret.returned, 0) AS returned
+       FROM sales_invoices si
+       LEFT JOIN (
+         SELECT invoice_ref, industry_id, SUM(grand_total) AS returned
+           FROM sales_returns
+          WHERE doc_status = 'Completed'
+          GROUP BY invoice_ref, industry_id
+       ) ret ON ret.invoice_ref = si.invoice_no AND ret.industry_id = si.industry_id
+      WHERE si.agent_id = $1 AND si.industry_id = $2
+        AND COALESCE(si.doc_status, '') NOT IN ('Draft', 'Cancelled')
+      ORDER BY si.invoice_date DESC, si.id DESC`,
+    [agent.id, industryId]
+  );
+
+  const invoices = invRes.rows.map((r) => {
+    const gross = Number(r.grand_total) || 0;
+    const returned = Number(r.returned) || 0;
+      const netVal = Math.max(gross - returned, 0);
+    const paidAmt = Number(r.paid_amount) || 0;
+    const customerPaid = netVal > 0 && (r.payment_status === 'Paid' || paidAmt >= netVal - 0.009);
+    return {
+      id: r.id,
+      invoice_no: r.invoice_no,
+      invoice_date: r.invoice_date,
+      customer: r.customer,
+      gross: round2(gross),
+      returned: round2(returned),
+      net: round2(netVal),
+      customer_paid_amount: round2(paidAmt),
+      customer_paid: customerPaid,
+      month: monthKeyOf(r.invoice_date),
+      commission: 0,
+      payable: 0,
+      pending: 0
+    };
+  });
+
+  const monthNet = {};
+  invoices.forEach((r) => { monthNet[r.month] = (monthNet[r.month] || 0) + r.net; });
+
+  invoices.forEach((r) => {
+    let comm = 0;
+    if (type === 'Percentage') comm = (r.net * rate) / 100;
+    else if (type === 'Fixed') comm = r.net > 0 ? rate : 0;
+    else if (type === 'Tiered') comm = (r.net * tierPct(monthNet[r.month])) / 100;
+       r.commission = round2(comm);
+    r.payable = r.customer_paid ? r.commission : 0;
+    r.pending = round2(r.commission - r.payable);
+  });
+  const payRes = await pool.query(
+    `SELECT id, amount, paid_date, method, note, created_by, created_at
+       FROM agent_commission_payments
+      WHERE agent_id = $1 AND industry_id = $2
+      ORDER BY paid_date DESC, id DESC`,
+    [agent.id, industryId]
+  );
+  const payments = payRes.rows.map((p) => ({ ...p, amount: Number(p.amount) }));
+
+  const nowKey = monthKeyOf(new Date());
+  const thisMonth = invoices.filter((r) => r.month === nowKey);
+  const totalEarned = round2(invoices.reduce((s, r) => s + r.payable, 0));
+  const pendingCommission = round2(invoices.reduce((s, r) => s + r.pending, 0));
+  const paid = round2(payments.reduce((s, p) => s + p.amount, 0));
+
+  return {
+    invoices,
+    payments,
+    summary: {
+      invoiceCount: invoices.length,
+      totalSales: round2(invoices.reduce((s, r) => s + r.net, 0)),
+      salesThisMonth: round2(thisMonth.reduce((s, r) => s + r.net, 0)),
+      earnedThisMonth: round2(thisMonth.reduce((s, r) => s + r.payable, 0)),
+      totalEarned,
+      pendingCommission,
+      paid,
+      balance: round2(totalEarned - paid)
+    }
+  };
+}
+
+// Keeps the original signature so getAllAgents / getAgentById / updateAgent keep working.
 async function calculateAgentCommission(agentId, commissionType, commissionRate, industryId) {
   try {
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    const monthStart = startOfMonth.toISOString().split('T')[0];
-
-    // Get all sales_invoices linked to this agent this month, within
-    // the current industry workspace. "Completed" in this ERP is
-    // represented by payment_status = 'Paid' on sales_invoices.
-    const result = await pool.query(
-      `SELECT COALESCE(SUM(grand_total), 0) as total
-       FROM sales_invoices
-       WHERE agent_id = $1 AND industry_id = $2 AND invoice_date >= $3`,
-      [agentId, industryId, monthStart]
+    const { summary } = await buildAgentLedger(
+      { id: agentId, commission_type: commissionType, commission_rate: commissionRate },
+      industryId
     );
-
-    const salesThisMonth = parseFloat(result.rows[0].total) || 0;
-    let totalEarned = 0;
-
-    if (commissionType === 'Percentage') {
-      totalEarned = (salesThisMonth * commissionRate) / 100;
-    } else if (commissionType === 'Fixed') {
-      totalEarned = commissionRate; // Fixed monthly amount
-    } else if (commissionType === 'Tiered') {
-      // Tiered: implement based on your bracket logic
-      // For now, using simple percentage as fallback
-      totalEarned = (salesThisMonth * commissionRate) / 100;
-    }
-
     return {
-      salesThisMonth: Math.round(salesThisMonth),
-      totalEarned: Math.round(totalEarned)
+      salesThisMonth: summary.salesThisMonth,
+      earnedThisMonth: summary.earnedThisMonth,
+      totalSales: summary.totalSales,
+      totalEarned: summary.totalEarned,
+      paid: summary.paid,
+      balance: summary.balance
     };
   } catch (err) {
     console.error('Error calculating commission:', err.message);
-    return { salesThisMonth: 0, totalEarned: 0 };
+    return { salesThisMonth: 0, earnedThisMonth: 0, totalSales: 0, totalEarned: 0, paid: 0, balance: 0 };
   }
 }
+
+const AGENT_COLS = `id, name, email, phone, commission_type, commission_rate, status, region, notes, join_date, customers_assigned AS customers`;
+
+// ── GET AGENT STATEMENT (invoices + commission + payments) ──
+const getAgentStatement = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!/^\d+$/.test(String(id))) return res.status(400).json({ success: false, error: 'Invalid agent id' });
+    const industryId = req.industryId;
+
+    const a = await pool.query(
+      `SELECT ${AGENT_COLS} FROM sales_commission_agents WHERE id = $1 AND industry_id = $2`,
+      [id, industryId]
+    );
+    if (a.rows.length === 0) return res.status(404).json({ success: false, error: 'Agent not found' });
+
+    const ledger = await buildAgentLedger(a.rows[0], industryId);
+    res.status(200).json({ success: true, agent: a.rows[0], ...ledger });
+  } catch (err) {
+    console.error('❌ Agent Statement Error:', err.message);
+    res.status(500).json({ success: false, error: 'Failed to load agent statement' });
+  }
+};
+
+// ── RECORD A COMMISSION PAYMENT TO THE AGENT ──
+const addAgentPayment = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!/^\d+$/.test(String(id))) return res.status(400).json({ success: false, error: 'Invalid agent id' });
+    const industryId = req.industryId;
+    const { paid_date, method, note } = req.body;
+    const amount = Number(req.body.amount);
+
+    if (!isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, error: 'Enter a payment amount greater than 0' });
+    }
+
+    const a = await pool.query(
+      `SELECT ${AGENT_COLS} FROM sales_commission_agents WHERE id = $1 AND industry_id = $2`,
+      [id, industryId]
+    );
+    if (a.rows.length === 0) return res.status(404).json({ success: false, error: 'Agent not found' });
+
+    const before = await buildAgentLedger(a.rows[0], industryId);
+    if (amount > before.summary.balance + 0.009) {
+      return res.status(400).json({
+        success: false,
+        error: `Amount exceeds the balance payable (₹${before.summary.balance.toLocaleString('en-IN')})`
+      });
+    }
+
+    await pool.query(
+      `INSERT INTO agent_commission_payments (industry_id, agent_id, amount, paid_date, method, note, created_by)
+       VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, $6, $7)`,
+      [industryId, id, round2(amount), paid_date || null, method || null, note || null, req.user?.email || null]
+    );
+
+    const after = await buildAgentLedger(a.rows[0], industryId);
+    res.status(201).json({ success: true, message: 'Payment recorded', summary: after.summary, payments: after.payments });
+  } catch (err) {
+    console.error('❌ Add Agent Payment Error:', err.message);
+    res.status(500).json({ success: false, error: 'Failed to record payment' });
+  }
+};
+
+// ── DELETE A COMMISSION PAYMENT RECORD ──
+const deleteAgentPayment = async (req, res) => {
+  try {
+    await ensureAgentSchema();
+    const { id, paymentId } = req.params;
+    if (!/^\d+$/.test(String(id)) || !/^\d+$/.test(String(paymentId))) {
+      return res.status(400).json({ success: false, error: 'Invalid id' });
+    }
+    const result = await pool.query(
+      'DELETE FROM agent_commission_payments WHERE id = $1 AND agent_id = $2 AND industry_id = $3 RETURNING id',
+      [paymentId, id, req.industryId]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: 'Payment not found' });
+    res.status(200).json({ success: true, message: 'Payment deleted' });
+  } catch (err) {
+    console.error('❌ Delete Agent Payment Error:', err.message);
+    res.status(500).json({ success: false, error: 'Failed to delete payment' });
+  }
+};
 
 // ── RECALCULATE COMMISSION FOR ALL AGENTS ──
 const recalculateCommissions = async (req, res) => {
@@ -444,5 +648,8 @@ module.exports = {
   updateAgent,
   deleteAgent,
   getDashboardStats,
-  recalculateCommissions
+  recalculateCommissions,
+  getAgentStatement,
+  addAgentPayment,
+  deleteAgentPayment
 };

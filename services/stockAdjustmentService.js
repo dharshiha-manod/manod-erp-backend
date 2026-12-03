@@ -30,6 +30,36 @@ const generateReferenceNo = async (industryId, client = pool) => {
 
 const stockLocationService = require('./stockLocationService');
 
+// Stock of a product at ONE business location (by name, scoped to the industry).
+// Reads product_stock_by_location — same source the Location-wise Stock Report uses.
+const getStockAtLocationByName = async (client, productId, locationName, industryId) => {
+  const r = await client.query(
+    `SELECT COALESCE(SUM(psl.quantity), 0) AS qty
+     FROM   product_stock_by_location psl
+     JOIN   business_locations bl ON bl.id = psl.location_id
+     WHERE  psl.product_id = $1 AND bl.location_name = $2 AND bl.industry_id = $3`,
+    [productId, locationName, industryId]
+  );
+  return parseFloat(r.rows[0].qty) || 0;
+};
+
+// Blocks an adjustment that would take any product below zero AT THAT LOCATION.
+// rows = [{ product_id | id, quantity }]
+const assertLocationStock = async (client, industryId, locationName, rows) => {
+  for (const it of rows) {
+    const productId = parseInt(it.product_id || it.id, 10);
+    const qty       = parseFloat(it.quantity) || 0;
+    const prodRes   = await client.query(
+      `SELECT name FROM products WHERE id = $1 AND industry_id = $2`, [productId, industryId]
+    );
+    if (prodRes.rows.length === 0) throw new Error(`Product not found (id: ${productId})`);
+    const available = await getStockAtLocationByName(client, productId, locationName, industryId);
+    if (available - qty < 0) {
+      throw new Error(`Insufficient stock for "${prodRes.rows[0].name}" at "${locationName}": available ${available}, cannot adjust by ${qty}`);
+    }
+  }
+};
+
 const resolveLocationId = async (client, locationName, industryId) => {
   if (!locationName) return null;
   const r = await client.query(
@@ -159,11 +189,16 @@ const fetchAdjustmentById = async (id, industryId) => {
   const items = await pool.query(
     `SELECT sai.id, sai.stock_adjustment_id, sai.product_id,
             sai.quantity, sai.unit_cost, sai.subtotal,
-            p.name AS product_name, p.sku, p.current_stock
+                p.name AS product_name, p.sku,
+            (SELECT COALESCE(SUM(psl.quantity), 0)
+               FROM product_stock_by_location psl
+               JOIN business_locations bl ON bl.id = psl.location_id
+              WHERE psl.product_id = sai.product_id
+                AND bl.location_name = $2 AND bl.industry_id = $3) AS current_stock
      FROM   stock_adjustment_items sai
      LEFT   JOIN products p ON p.id = sai.product_id
      WHERE  sai.stock_adjustment_id = $1 ORDER BY sai.id`,
-    [id]
+    [id, hdr.rows[0].location, industryId]
   );
   return { ...hdr.rows[0], items: items.rows };
 };
@@ -190,22 +225,7 @@ const createAdjustment = async (industryId, body, userId, userName) => {
       totalAmount += (parseFloat(it.quantity) || 0) * (parseFloat(it.unit_cost) || 0);
     }
 
-    // Block adjustments that would take any product's stock negative
-    // (scoped to this industry — a product id from another workspace must not resolve)
-    for (const it of items) {
-      const productId = parseInt(it.product_id || it.id, 10);
-      const qty       = parseFloat(it.quantity) || 0;
-      const prodRes    = await client.query(
-        `SELECT name, COALESCE(current_stock,0) AS current_stock FROM products WHERE id = $1 AND industry_id = $2`,
-        [productId, industryId]
-      );
-      if (prodRes.rows.length === 0) throw new Error(`Product not found (id: ${productId})`);
-      const { name, current_stock } = prodRes.rows[0];
-      if (current_stock - qty < 0) {
-        throw new Error(`Insufficient stock for "${name}": current stock is ${current_stock}, cannot adjust by ${qty}`);
-      }
-    }
-    // Reject a location string that isn't a real registered business location
+      // Reject a location string that isn't a real registered business location
     // IN THIS INDUSTRY — same guard used in stockTransferService.createStockTransfer.
     const locCheck = await client.query(
       `SELECT id FROM business_locations WHERE location_name = $1 AND industry_id = $2`,
@@ -214,6 +234,9 @@ const createAdjustment = async (industryId, body, userId, userName) => {
     if (locCheck.rows.length === 0) {
       throw new Error(`Location "${body.location}" does not exist in this Industry's Business Locations`);
     }
+    // Block adjustments that would take any product's stock negative AT THIS LOCATION
+    // (scoped to this industry — a product id from another workspace must not resolve)
+    await assertLocationStock(client, industryId, body.location, items);
     // created_by = UUID — use $10::uuid so string from JWT is cast properly
     const hdrRes = await client.query(
       `INSERT INTO stock_adjustments
@@ -300,20 +323,8 @@ const updateAdjustment = async (industryId, id, body, userId, userName) => {
     // Block adjustments that would take any product's stock negative
     // (only check when items are being changed and status isn't already Completed,
     //  since a Completed adjustment's stock impact is already applied/reflected)
-    if (items && prev.status !== 'Completed') {
-      for (const it of items) {
-        const productId = parseInt(it.product_id || it.id, 10);
-        const qty        = parseFloat(it.quantity) || 0;
-        const prodRes     = await client.query(
-          `SELECT name, COALESCE(current_stock,0) AS current_stock FROM products WHERE id = $1 AND industry_id = $2`,
-          [productId, industryId]
-        );
-        if (prodRes.rows.length === 0) throw new Error(`Product not found (id: ${productId})`);
-        const { name, current_stock } = prodRes.rows[0];
-        if (current_stock - qty < 0) {
-          throw new Error(`Insufficient stock for "${name}": current stock is ${current_stock}, cannot adjust by ${qty}`);
-        }
-      }
+       if (items && prev.status !== 'Completed') {
+      await assertLocationStock(client, industryId, body.location || prev.location, items);
     }
     const sets   = [];
     const params = [];
@@ -359,6 +370,10 @@ const updateAdjustment = async (industryId, id, body, userId, userName) => {
     if (prev.status !== 'Completed' && newStatus === 'Completed') {
       const finalLocation = body.location || prev.location;
       const locId = await resolveLocationId(client, finalLocation, industryId);
+      const doneItems = await client.query(
+        `SELECT product_id, quantity FROM stock_adjustment_items WHERE stock_adjustment_id = $1`, [id]
+      );
+      await assertLocationStock(client, industryId, finalLocation, doneItems.rows);
       await applyStockImpact(id, 'apply', client, locId);
     }
 await client.query('COMMIT');
@@ -429,6 +444,10 @@ const approveAdjustment = async (industryId, id, userId, userName) => {
     const oldData = ex.rows[0];
     await client.query(`UPDATE stock_adjustments SET status='Completed',updated_at=NOW() WHERE id=$1 AND industry_id=$2`, [id, industryId]);
     const locId = await resolveLocationId(client, ex.rows[0].location, industryId);
+    const apprItems = await client.query(
+      `SELECT product_id, quantity FROM stock_adjustment_items WHERE stock_adjustment_id = $1`, [id]
+    );
+    await assertLocationStock(client, industryId, ex.rows[0].location, apprItems.rows);
     await applyStockImpact(id, 'apply', client, locId);
     await client.query('COMMIT');
     const updated = await fetchAdjustmentById(id, industryId);
@@ -471,15 +490,29 @@ const getAdjustmentStats = async (industryId) => {
 };
 
 // ── PRODUCTS LIST — mirrors stockTransferService exactly ──────────────────────
-const getProductsList = async (industryId, search = '') => {
-  const params    = [industryId, ...(search ? [`%${search}%`] : [])];
-  const whereExtra = search
-    ? `AND (LOWER(name) LIKE LOWER($2) OR LOWER(sku) LIKE LOWER($2))`
-    : '';
+// When `location` (business location NAME) is passed, current_stock is the stock
+// AT THAT LOCATION (product_stock_by_location), not the all-locations total.
+const getProductsList = async (industryId, search = '', location = '') => {
+  const params = [industryId];
+  let stockExpr = `COALESCE(current_stock,0)`;
+  if (location) {
+    params.push(location);
+    stockExpr = `(SELECT COALESCE(SUM(psl.quantity),0)
+                    FROM product_stock_by_location psl
+                    JOIN business_locations bl ON bl.id = psl.location_id
+                   WHERE psl.product_id = products.id
+                     AND bl.location_name = $${params.length}
+                     AND bl.industry_id = $1)`;
+  }
+  let whereExtra = '';
+  if (search) {
+    params.push(`%${search}%`);
+    whereExtra = `AND (LOWER(name) LIKE LOWER($${params.length}) OR LOWER(sku) LIKE LOWER($${params.length}))`;
+  }
   const r = await pool.query(
     `SELECT id, name AS product_name, sku,
             COALESCE(purchase_price_exc_tax,0) AS unit_cost,
-            COALESCE(current_stock,0)          AS current_stock
+            ${stockExpr}                       AS current_stock
      FROM   products
      WHERE  industry_id = $1
        AND  (status IS NULL OR status NOT IN ('inactive','disabled'))

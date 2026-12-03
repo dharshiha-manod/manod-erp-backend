@@ -16,11 +16,11 @@ const SELECT_COLS = `id, template_type, email_subject, cc_email, bcc_email, emai
 /**
  * FETCH ALL NOTIFICATION TEMPLATES
  */
-const fetchAllTemplates = async (filters = {}) => {
+const fetchAllTemplates = async (industryId, filters = {}) => {
   const { search = '', auto_email = '', auto_sms = '', auto_whatsapp = '' } = filters;
 
-  const params = [];
-  const where = ['is_deleted = FALSE'];
+  const params = [industryId];
+  const where = ['is_deleted = FALSE', 'industry_id = $1'];
 
   if (search) {
     params.push(`%${search}%`);
@@ -53,11 +53,11 @@ const fetchAllTemplates = async (filters = {}) => {
   }
 };
 
-const fetchTemplateById = async (id) => {
+const fetchTemplateById = async (id, industryId) => {
   try {
     const result = await pool.query(
-      `SELECT ${SELECT_COLS} FROM notification_templates WHERE id = $1 AND is_deleted = FALSE`,
-      [id]
+      `SELECT ${SELECT_COLS} FROM notification_templates WHERE id = $1 AND industry_id = $2 AND is_deleted = FALSE`,
+      [id, industryId]
     );
     return result.rows[0] || null;
   } catch (err) {
@@ -71,11 +71,11 @@ const fetchTemplateById = async (id) => {
  * Returns null (not an error) if no row exists yet — the frontend
  * treats that as "unsaved / empty form".
  */
-const fetchTemplateByType = async (templateType) => {
+const fetchTemplateByType = async (templateType, industryId) => {
   try {
     const result = await pool.query(
-      `SELECT ${SELECT_COLS} FROM notification_templates WHERE template_type = $1 AND is_deleted = FALSE`,
-      [templateType]
+      `SELECT ${SELECT_COLS} FROM notification_templates WHERE template_type = $1 AND industry_id = $2 AND is_deleted = FALSE`,
+      [templateType, industryId]
     );
     return result.rows[0] || null;
   } catch (err) {
@@ -84,7 +84,7 @@ const fetchTemplateByType = async (templateType) => {
   }
 };
 
-const createTemplate = async (data) => {
+const createTemplate = async (industryId, data) => {
   const {
     template_type,
     email_subject = null,
@@ -106,8 +106,8 @@ const createTemplate = async (data) => {
     const result = await pool.query(
       `INSERT INTO notification_templates
         (template_type, email_subject, cc_email, bcc_email, email_body, auto_email,
-         sms_body, auto_sms, whatsapp_body, auto_whatsapp, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         sms_body, auto_sms, whatsapp_body, auto_whatsapp, industry_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        RETURNING ${SELECT_COLS}`,
       [
         template_type.trim(),
@@ -120,6 +120,7 @@ const createTemplate = async (data) => {
         !!auto_sms,
         whatsapp_body || null,
         !!auto_whatsapp,
+        industryId,
       ]
     );
     return result.rows[0];
@@ -132,13 +133,13 @@ const createTemplate = async (data) => {
   }
 };
 
-const updateTemplate = async (id, data) => {
+const updateTemplate = async (id, industryId, data) => {
   const { email_subject, cc_email, bcc_email, email_body, auto_email, sms_body, auto_sms, whatsapp_body, auto_whatsapp } = data;
 
   try {
     const checkResult = await pool.query(
-      'SELECT id FROM notification_templates WHERE id = $1 AND is_deleted = FALSE',
-      [id]
+      'SELECT id FROM notification_templates WHERE id = $1 AND industry_id = $2 AND is_deleted = FALSE',
+      [id, industryId]
     );
     if (checkResult.rows.length === 0) {
       throw new Error('Notification template not found');
@@ -149,7 +150,7 @@ const updateTemplate = async (id, data) => {
        SET email_subject = $1, cc_email = $2, bcc_email = $3, email_body = $4,
            auto_email = $5, sms_body = $6, auto_sms = $7, whatsapp_body = $8, auto_whatsapp = $9,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $10 AND is_deleted = FALSE
+       WHERE id = $10 AND industry_id = $11 AND is_deleted = FALSE
        RETURNING ${SELECT_COLS}`,
       [
         email_subject || null,
@@ -162,6 +163,7 @@ const updateTemplate = async (id, data) => {
         whatsapp_body || null,
         auto_whatsapp !== undefined ? !!auto_whatsapp : false,
         id,
+        industryId,
       ]
     );
     return result.rows[0];
@@ -176,7 +178,7 @@ const updateTemplate = async (id, data) => {
  * The frontend saves per-tab without ever knowing an `id` — if a row
  * for this template_type exists it's updated, otherwise it's created.
  */
-const upsertTemplateByType = async (templateType, data) => {
+const upsertTemplateByType = async (templateType, industryId, data) => {
   if (!templateType || !templateType.trim()) {
     throw new Error('Template type is required');
   }
@@ -197,9 +199,9 @@ const upsertTemplateByType = async (templateType, data) => {
     const result = await pool.query(
       `INSERT INTO notification_templates
         (template_type, email_subject, cc_email, bcc_email, email_body, auto_email,
-         sms_body, auto_sms, whatsapp_body, auto_whatsapp, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-       ON CONFLICT (template_type)
+         sms_body, auto_sms, whatsapp_body, auto_whatsapp, industry_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT (industry_id, template_type)
        DO UPDATE SET
          email_subject  = EXCLUDED.email_subject,
          cc_email       = EXCLUDED.cc_email,
@@ -226,6 +228,7 @@ const upsertTemplateByType = async (templateType, data) => {
         !!auto_sms,
         whatsapp_body || null,
         !!auto_whatsapp,
+        industryId,
       ]
     );
     return result.rows[0];
@@ -235,11 +238,11 @@ const upsertTemplateByType = async (templateType, data) => {
   }
 };
 
-const deleteTemplate = async (id) => {
+const deleteTemplate = async (id, industryId) => {
   try {
     const checkResult = await pool.query(
-      'SELECT id FROM notification_templates WHERE id = $1 AND is_deleted = FALSE',
-      [id]
+      'SELECT id FROM notification_templates WHERE id = $1 AND industry_id = $2 AND is_deleted = FALSE',
+      [id, industryId]
     );
     if (checkResult.rows.length === 0) {
       throw new Error('Notification template not found');
@@ -247,9 +250,9 @@ const deleteTemplate = async (id) => {
     const result = await pool.query(
       `UPDATE notification_templates
        SET is_deleted = TRUE, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $1
+       WHERE id = $1 AND industry_id = $2
        RETURNING id, template_type`,
-      [id]
+      [id, industryId]
     );
     return { id: result.rows[0].id, template_type: result.rows[0].template_type, deleted: true };
   } catch (err) {
@@ -258,7 +261,7 @@ const deleteTemplate = async (id) => {
   }
 };
 
-const getActiveTemplatesByChannel = async (channel) => {
+const getActiveTemplatesByChannel = async (channel, industryId) => {
   const validChannels = ['email', 'sms', 'whatsapp'];
   if (!validChannels.includes(channel)) {
     throw new Error(`Invalid channel. Must be one of: ${validChannels.join(', ')}`);
@@ -267,13 +270,13 @@ const getActiveTemplatesByChannel = async (channel) => {
   try {
     let query = '';
     if (channel === 'email') {
-      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_email = TRUE AND email_body IS NOT NULL AND is_deleted = FALSE`;
+      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_email = TRUE AND email_body IS NOT NULL AND is_deleted = FALSE AND industry_id = $1`;
     } else if (channel === 'sms') {
-      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_sms = TRUE AND sms_body IS NOT NULL AND is_deleted = FALSE`;
+      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_sms = TRUE AND sms_body IS NOT NULL AND is_deleted = FALSE AND industry_id = $1`;
     } else {
-      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_whatsapp = TRUE AND whatsapp_body IS NOT NULL AND is_deleted = FALSE`;
+      query = `SELECT ${SELECT_COLS} FROM notification_templates WHERE auto_whatsapp = TRUE AND whatsapp_body IS NOT NULL AND is_deleted = FALSE AND industry_id = $1`;
     }
-    const result = await pool.query(query);
+    const result = await pool.query(query, [industryId]);
     return result.rows;
   } catch (err) {
     console.error('getActiveTemplatesByChannel error:', err.message);

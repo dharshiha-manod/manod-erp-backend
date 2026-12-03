@@ -13,8 +13,15 @@ const getDefaultLocationId = async (client, industryId = null) => {
 
 const resolveLocationId = async (client, industryId, nameOrId) => {
   if (nameOrId !== undefined && nameOrId !== null && nameOrId !== '') {
-    if (typeof nameOrId === 'number' || /^\d+$/.test(String(nameOrId))) {
-      return parseInt(nameOrId, 10);
+       if (typeof nameOrId === 'number' || /^\d+$/.test(String(nameOrId))) {
+      const locId = parseInt(nameOrId, 10);
+      if (!industryId) return locId;
+      const { rows: own } = await client.query(
+        `SELECT id FROM business_locations WHERE id=$1 AND industry_id=$2`,
+        [locId, industryId]
+      );
+      if (!own[0]) throw new Error('Selected location does not belong to the active industry.');
+      return own[0].id;
     }
     // Name lookups are ALWAYS scoped to industry_id — a same-named
     // location belonging to a different industry must never match here,
@@ -38,13 +45,13 @@ const adjustStockAtLocation = async (client, productId, locationId, delta, { all
   // product_id would violate the FK constraint and abort the whole
   // transaction (this is what was breaking Stock Transfer / Purchase
   // Return deletes). Just skip the stock movement for that line.
-  const productExists = await client.query(`SELECT 1 FROM products WHERE id=$1`, [productId]);
+  const productExists = await client.query(`SELECT industry_id FROM products WHERE id=$1`, [productId]);
   if (productExists.rows.length === 0) {
     console.warn(`[stockLocationService] Skipping stock adjustment — product ${productId} no longer exists`);
     return null;
   }
 
-  const locId = locationId || await getDefaultLocationId(client);
+  const locId = locationId || await getDefaultLocationId(client, productExists.rows[0].industry_id);
   const existing = await client.query(
     `SELECT quantity FROM product_stock_by_location WHERE product_id=$1 AND location_id=$2 FOR UPDATE`,
     [productId, locId]

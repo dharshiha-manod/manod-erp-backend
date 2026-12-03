@@ -241,6 +241,7 @@ const reportService = require('../services/reportService');
       }
 
       const values = {
+        industry_id: req.industryId,
         contact_name: ledger.contact.name,
         contact_type: ledger.contact.contact_type,
         total_business: fmtINR(ledger.summary.total),
@@ -297,7 +298,16 @@ const reportService = require('../services/reportService');
   // Industry-scoped as of the Reports isolation audit — see reportService.js.
   const activityLogReport = async (req, res) => {
     try {
-      const { rows, total, summary } = await reportService.getActivityLogReport(req.industryId, req.query);
+      const { rows, total, summary } = await reportService.getActivityLogReport(
+        req.industryId,
+        req.query,
+        // 'All Industries' view is a Super Admin-only feature
+        {
+          allIndustries: req.isSuperAdmin === true && req.query.scope === 'all',
+          // Login/Logout-only view is Super Admin only (enforced here, not just in UI)
+          authOnly: req.isSuperAdmin === true && req.query.view === 'auth',
+        }
+      );
       res.json({ success: true, data: rows, total, summary });
     } catch (err) {
       console.error('❌ [reportsController.activityLogReport]', err.message);

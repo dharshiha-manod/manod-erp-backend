@@ -17,7 +17,10 @@ const {
   updateAgent,
   deleteAgent,
   getDashboardStats,
-  recalculateCommissions
+  recalculateCommissions,
+  getAgentStatement,
+  addAgentPayment,
+  deleteAgentPayment
 } = require('../controllers/commissionAgentController');
 
 // ───────────────────────────────────────────────────
@@ -84,6 +87,32 @@ router.post('/:id/recalculate',
   requireIndustry,
   requirePermission('Sales Commission', 'Edit agent'), 
   recalculateCommissions
+);
+
+// ── GET /api/sales-commission-agents/:id/statement ──
+// Invoices, commission earned, payments & balance for one agent
+router.get('/:id/statement',
+  authenticateToken,
+  requireIndustry,
+  requirePermission('Sales Commission', 'View agents'),
+  getAgentStatement
+);
+
+// ── POST /api/sales-commission-agents/:id/payments ──
+// Record a commission payment made to the agent
+router.post('/:id/payments',
+  authenticateToken,
+  requireIndustry,
+  requirePermission('Sales Commission', 'Edit agent'),
+  addAgentPayment
+);
+
+// ── DELETE /api/sales-commission-agents/:id/payments/:paymentId ──
+router.delete('/:id/payments/:paymentId',
+  authenticateToken,
+  requireIndustry,
+  requirePermission('Sales Commission', 'Edit agent'),
+  deleteAgentPayment
 );
 
 module.exports = router;

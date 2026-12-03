@@ -10,6 +10,8 @@ const cors    = require('cors');
 require('dotenv').config();
 
 const app = express();
+app.set('trust proxy', true); // real client IP behind nginx / Render / etc.
+app.set('trust proxy', true); // real client IP behind nginx / Render / etc.
 
 // ── MIDDLEWARE ────────────────────────────────────────────────
 const allowedOrigins = [
@@ -32,6 +34,10 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Activity Log safety net: logs any successful create/update/delete that a
+// module did not log by itself (must come before all routes).
+app.use('/api', require('./middleware/autoActivityLog'));
 
 // Serve uploaded files (Essentials → Documents attachments live here)
 app.use('/uploads', express.static('uploads'));

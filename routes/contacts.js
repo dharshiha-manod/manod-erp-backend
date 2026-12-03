@@ -25,6 +25,7 @@ router.get('/stats', authenticateToken, requireAnyPermission(VIEW_CONTACTS), ctr
 
 // ── Customer Groups (must come before /:id) ──
 router.get('/groups', authenticateToken, requireAnyPermission(VIEW_CONTACTS), ctrl.getAllGroups);
+router.get('/groups/price-groups', authenticateToken, requireAnyPermission(VIEW_CONTACTS), ctrl.getPriceGroupOptions);
 router.post('/groups', authenticateToken, requireAnyPermission(ADD_CONTACTS), ctrl.createGroup);
 router.put('/groups/:id', authenticateToken, requireAnyPermission(EDIT_CONTACTS), ctrl.updateGroup);
 router.delete('/groups/:id', authenticateToken, requireAnyPermission(DELETE_CONTACTS), ctrl.deleteGroup);

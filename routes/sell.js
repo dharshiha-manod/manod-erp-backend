@@ -41,6 +41,7 @@ router.get('/sales-invoice/:id',  authenticateToken, requireIndustry, requireAny
 router.post('/sales-invoice',     authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.createInvoice);
 router.put('/sales-invoice/:id',  authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.updateInvoice);
 router.delete('/sales-invoice/:id', authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.deleteInvoice);
+router.post('/sales-invoice/:id/send-email', authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.sendInvoiceEmail);
 
 // ═══════════════════════════════════════════════════════════════
 // POS SALES  → /api/pos-sales

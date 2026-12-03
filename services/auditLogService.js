@@ -1,6 +1,34 @@
 const pool = require('../config/database');
+const { logActivity } = require('./activityLogService');
+const { getContext } = require('./requestContext');
+
+// These (module -> actions) are ALREADY written to the Activity Log by their
+// controllers, so we do not copy them again (that would show every event twice).
+const ALREADY_IN_ACTIVITY_LOG = {
+  'Products':          ['CREATE', 'UPDATE', 'DELETE'],
+  'Purchases':         ['CREATE', 'UPDATE'],
+  'PurchaseReturn':    ['CREATE', 'UPDATE'],
+  'Purchase Returns':  ['CREATE', 'UPDATE'],
+  'SalesInvoice':      ['CREATE'],
+  'SalesReturn':       ['CREATE'],
+  'POSSale':           ['CREATE'],
+  'Expenses':          ['CREATE', 'UPDATE'],
+  'Stock Adjustments': ['CREATE'],
+  'Stock Transfers':   ['CREATE', 'UPDATE'],
+};
+
+const ACTION_WORDS = {
+  CREATE: 'Created',
+  UPDATE: 'Updated',
+  DELETE: 'Deleted',
+  ALLOCATE: 'Allocated',
+  BLOCKED_OVERPAYMENT: 'Blocked overpayment',
+};
 
 const logAudit = async ({ businessId, userId, userName, module, action, recordId, recordLabel, oldData, newData, ip }) => {
+  // Mark right away (before any await) so autoActivityLog never adds a duplicate.
+  const reqCtx = getContext();
+  if (reqCtx) reqCtx.logged = true;
   try {
     await pool.query(
       `INSERT INTO audit_logs (business_id, user_id, user_name, module, action, record_id, record_label, old_data, new_data, ip_address)
@@ -10,6 +38,26 @@ const logAudit = async ({ businessId, userId, userName, module, action, recordId
     );
   } catch (err) {
     console.error('[auditLog] failed:', err.message); // never throws — logging must never break the real action
+  }
+
+  // Also show the event in the Activity Log page, tagged with the industry of
+  // the request that caused it (so each industry only sees its own).
+  try {
+    const alreadyLogged = (ALREADY_IN_ACTIVITY_LOG[module] || []).includes(action);
+    if (!alreadyLogged) {
+      const word = ACTION_WORDS[action] || action;
+      logActivity({
+        userId,
+        userName,
+        module,
+        action: `${word} ${recordLabel || (recordId ? '#' + recordId : '')}`.trim(),
+        detail: module,
+        ip: ip || null,
+        industryId: getContext()?.industryId ?? null,
+      });
+    }
+  } catch (err) {
+    console.error('[auditLog→activity] failed:', err.message);
   }
 };
 

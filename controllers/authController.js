@@ -9,6 +9,7 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/database');
+const { logActivity } = require('../services/activityLogService');
 
 // ── REGISTER NEW USER ──
 const register = async (req, res) => {
@@ -129,6 +130,7 @@ const login = async (req, res) => {
     const ADMIN_ROLES = ['super admin', 'administrator', 'admin'];
     const roleName = user.role || '';
     const isAdmin = ADMIN_ROLES.includes(roleName.toLowerCase());
+    const isSuperAdmin = roleName.toLowerCase() === 'super admin';
 
     // Look up the industry this user belongs to (non-admins are locked to it).
     let industry = null;
@@ -151,6 +153,7 @@ const login = async (req, res) => {
         business_id: user.business_id,
         role: roleName,
         is_admin: isAdmin,
+        is_super_admin: isSuperAdmin,
         industry_id: user.industry_id || null,
       },
       process.env.JWT_SECRET,
@@ -158,6 +161,19 @@ const login = async (req, res) => {
     );
 
     console.log('🎫 Token created for user:', user.id);
+
+    // Activity Log: record EVERY successful login (any role), tagged with the
+    // industry the user belongs to (Super Admin falls back to the last
+    // workspace they used). Fire-and-forget: never blocks login.
+    logActivity({
+      userId: user.id,
+      userName: user.full_name || user.email,
+      module: 'Auth',
+      action: 'Login',
+      detail: `${user.email} logged in (${roleName || 'user'})`,
+      req,
+      industryId: user.industry_id || user.last_active_industry_id || null,
+    });
 
     // Return success
     res.status(200).json({
@@ -171,6 +187,7 @@ const login = async (req, res) => {
         phone: user.phone,
         role: roleName,
         is_admin: isAdmin,
+        is_super_admin: isSuperAdmin,
         industry_id: user.industry_id || null,
         industry_name: industry?.name || null,
       }
@@ -241,11 +258,35 @@ const verifyToken = (req, res) => {
 };
 
 // ── LOGOUT ──
-const logout = (req, res) => {
+const logout = async (req, res) => {
   console.log('👋 User logged out:', req.user.email);
-  res.status(200).json({ 
+
+  // Activity Log: record the logout (any role), tagged with the user's industry.
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, email, full_name, role, industry_id, last_active_industry_id
+       FROM users WHERE id = $1`,
+      [req.user.id]
+    );
+    const u = rows[0];
+    if (u) {
+      logActivity({
+        userId: u.id,
+        userName: u.full_name || u.email,
+        module: 'Auth',
+        action: 'Logout',
+        detail: `${u.email} logged out (${u.role || 'user'})`,
+        req,
+        industryId: u.industry_id || u.last_active_industry_id || null,
+      });
+    }
+  } catch (err) {
+    console.error('⚠️ Logout activity log failed:', err.message);
+  }
+
+  res.status(200).json({
     success: true,
-    message: 'Logged out successfully' 
+    message: 'Logged out successfully'
   });
 };
 

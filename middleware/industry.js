@@ -1,7 +1,9 @@
 const jwt = require('jsonwebtoken');
 const pool = require('../config/database');
+const { runWithContext, getContext } = require('../services/requestContext');
 
 const ADMIN_ROLES = ['super admin', 'administrator', 'admin'];
+const SUPER_ADMIN_ROLE = 'super admin';
 
 const requireIndustry = async (req, res, next) => {
   try {
@@ -34,22 +36,23 @@ const requireIndustry = async (req, res, next) => {
 
     const roleName = (u.rows[0].role || '').toLowerCase();
     const isAdmin = ADMIN_ROLES.includes(roleName);
+    const isSuperAdmin = roleName === SUPER_ADMIN_ROLE;
     const assignedIndustryId = u.rows[0].industry_id || null;
 
     let industryId;
 
-    if (isAdmin) {
-      // Admins may switch workspaces via the header (or fall back to their
-      // own assigned / last-active industry if no header was sent).
+    if (isSuperAdmin) {
+      // ONLY the Super Admin may switch workspaces via the header (or fall
+      // back to the assigned / last-active industry if no header was sent).
       const headerIndustryId = req.headers['x-industry-id'];
       industryId = headerIndustryId
         ? parseInt(headerIndustryId, 10)
         : (assignedIndustryId || u.rows[0].last_active_industry_id || null);
     } else {
-      // Non-admins are hard-locked to their assigned industry — the
-      // X-Industry-Id header (whatever the frontend happens to send) is
-      // deliberately ignored so a normal user can never manipulate a
-      // request to read/write another industry's data.
+      // Everyone else (Admin, Administrator and normal users) is hard-locked
+      // to the industry they were created in. The X-Industry-Id header is
+      // deliberately ignored so nobody can manipulate a request to read or
+      // write another industry's data.
       industryId = assignedIndustryId;
     }
 
@@ -57,9 +60,9 @@ const requireIndustry = async (req, res, next) => {
       return res.status(428).json({
         success: false,
         code: 'NO_INDUSTRY_SELECTED',
-        message: isAdmin
+        message: isSuperAdmin
           ? 'Please select an Industry workspace in General Settings before continuing.'
-          : 'Your account has no Industry assigned. Please contact your administrator.'
+          : 'Your account has no Industry assigned. Please contact the Super Admin.'
       });
     }
 
@@ -73,8 +76,12 @@ const requireIndustry = async (req, res, next) => {
 
     req.industryId = industryId;
     req.isAdmin = isAdmin;
+    req.isSuperAdmin = isSuperAdmin;
     req.userRoleName = u.rows[0].role;
-    next();
+    // Keep the industry available to everything this request calls (logging etc.)
+    const ctx = getContext();
+    if (ctx) { ctx.industryId = req.industryId; return next(); }
+    runWithContext({ industryId: req.industryId }, () => next());
   } catch (err) {
     console.error('requireIndustry error:', err.message);
     res.status(500).json({ success: false, message: 'Failed to resolve active industry' });

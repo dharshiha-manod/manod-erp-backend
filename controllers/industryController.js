@@ -10,11 +10,9 @@ exports.getIndustries = async (req, res) => {
     // is now already gated in requireIndustry, but this endpoint is what
     // populates the switcher dropdown, so it must not leak other
     // industries' names/ids to a normal user under any circumstance.
-    const roleName = (req.userRoleName || '').toLowerCase();
-    const ADMIN_ROLES = ['super admin', 'administrator', 'admin'];
-    const isAdmin = ADMIN_ROLES.includes(roleName);
-
-    if (!isAdmin) {
+    // Only the Super Admin sees every industry. Admins and normal users
+    // see just the one they belong to.
+    if (!req.isSuperAdmin) {
       const filtered = industries.filter(i => i.id === req.industryId);
       return res.status(200).json({ success: true, data: filtered });
     }

@@ -116,5 +116,12 @@ router.delete(
   requireAnyPermission(DELETE_PURCHASES),
   ctrl.deletePayment
 );
-
+// ── SEND PURCHASE ORDER TO SUPPLIER (email) ──────────────────────────────────
+// POST /api/purchases/:id/send-to-supplier
+router.post(
+  '/:id/send-to-supplier',
+  authenticateToken,
+  requireAnyPermission(ADD_PAYMENT),
+  ctrl.sendToSupplier
+);
 module.exports = router;

@@ -6,7 +6,7 @@ const svc = require('../services/notificationTemplateService');
 
 const getAllTemplates = async (req, res) => {
   try {
-    const templates = await svc.fetchAllTemplates(req.query);
+    const templates = await svc.fetchAllTemplates(req.industryId, req.query);
     res.json({ success: true, count: templates.length, templates });
   } catch (err) {
     console.error('Error fetching templates:', err.message);
@@ -16,7 +16,7 @@ const getAllTemplates = async (req, res) => {
 
 const getTemplateById = async (req, res) => {
   try {
-    const template = await svc.fetchTemplateById(req.params.id);
+    const template = await svc.fetchTemplateById(req.params.id, req.industryId);
     if (!template) {
       return res.status(404).json({ success: false, error: 'Template not found' });
     }
@@ -28,7 +28,7 @@ const getTemplateById = async (req, res) => {
 
 const getTemplateByType = async (req, res) => {
   try {
-    const template = await svc.fetchTemplateByType(req.params.templateType);
+    const template = await svc.fetchTemplateByType(req.params.templateType, req.industryId);
     // 404 here would force the frontend to special-case "new" templates —
     // instead return an empty shell so the form just renders blank.
     if (!template) {
@@ -57,7 +57,7 @@ const getTemplateByType = async (req, res) => {
 
 const createTemplate = async (req, res) => {
   try {
-    const template = await svc.createTemplate(req.body);
+    const template = await svc.createTemplate(req.industryId, req.body);
     res.status(201).json({ success: true, message: 'Notification template created successfully', template });
   } catch (err) {
     console.error('Error creating template:', err.message);
@@ -68,7 +68,7 @@ const createTemplate = async (req, res) => {
 
 const updateTemplate = async (req, res) => {
   try {
-    const template = await svc.updateTemplate(req.params.id, req.body);
+    const template = await svc.updateTemplate(req.params.id, req.industryId, req.body);
     res.json({ success: true, message: 'Notification template updated successfully', template });
   } catch (err) {
     console.error('Error updating template:', err.message);
@@ -85,7 +85,7 @@ const updateTemplate = async (req, res) => {
  */
 const upsertTemplateByType = async (req, res) => {
   try {
-    const template = await svc.upsertTemplateByType(req.params.templateType, req.body);
+    const template = await svc.upsertTemplateByType(req.params.templateType, req.industryId, req.body);
     res.json({ success: true, message: 'Notification template saved successfully', template });
   } catch (err) {
     console.error('Error saving template:', err.message);
@@ -95,7 +95,7 @@ const upsertTemplateByType = async (req, res) => {
 
 const deleteTemplate = async (req, res) => {
   try {
-    const deleted = await svc.deleteTemplate(req.params.id);
+    const deleted = await svc.deleteTemplate(req.params.id, req.industryId);
     res.json({ success: true, message: 'Notification template deleted successfully', deleted });
   } catch (err) {
     console.error('Error deleting template:', err.message);
@@ -106,7 +106,7 @@ const deleteTemplate = async (req, res) => {
 
 const getActiveTemplatesByChannel = async (req, res) => {
   try {
-    const templates = await svc.getActiveTemplatesByChannel(req.params.channel);
+    const templates = await svc.getActiveTemplatesByChannel(req.params.channel, req.industryId);
     res.json({ success: true, channel: req.params.channel, count: templates.length, templates });
   } catch (err) {
     const status = err.message.includes('Invalid channel') ? 400 : 500;
@@ -117,11 +117,11 @@ const getActiveTemplatesByChannel = async (req, res) => {
 const updateTemplateAutomation = async (req, res) => {
   try {
     const { auto_email, auto_sms, auto_whatsapp } = req.body;
-    const existing = await svc.fetchTemplateById(req.params.id);
+    const existing = await svc.fetchTemplateById(req.params.id, req.industryId);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Template not found' });
     }
-    const template = await svc.updateTemplate(req.params.id, {
+    const template = await svc.updateTemplate(req.params.id, req.industryId, {
       ...existing,
       auto_email: auto_email !== undefined ? auto_email : existing.auto_email,
       auto_sms: auto_sms !== undefined ? auto_sms : existing.auto_sms,

@@ -1112,11 +1112,11 @@ const getGSTQuarterly = async (industryId) => {
 // ═══════════════════════════════════════════════════════════════
 // 5b. GST SETTINGS
 // ═══════════════════════════════════════════════════════════════
-const getGSTSettings = async () => {
-  return await require('./taxCalcService').getSettings();
+const getGSTSettings = async (industryId) => {
+  return await require('./taxCalcService').getSettings(industryId);
 };
 
-const updateGSTSettings = async (data) => {
+const updateGSTSettings = async (industryId, data) => {
   const taxCalcService = require('./taxCalcService');
   await taxCalcService.ensureSchema();
   const {
@@ -1134,10 +1134,10 @@ const updateGSTSettings = async (data) => {
       reverse_charge_enabled = COALESCE($7, reverse_charge_enabled),
       filing_frequency = COALESCE($8, filing_frequency),
       updated_at = NOW()
-    WHERE id = (SELECT id FROM gst_settings ORDER BY id LIMIT 1)
+    WHERE id = (SELECT id FROM gst_settings WHERE industry_id = $9 ORDER BY id LIMIT 1)
     RETURNING *`,
     [business_gstin, business_state, default_cgst_rate, default_sgst_rate,
-     default_igst_rate, default_cess_rate, reverse_charge_enabled, filing_frequency]
+     default_igst_rate, default_cess_rate, reverse_charge_enabled, filing_frequency, industryId]
   );
   return rows[0];
 };

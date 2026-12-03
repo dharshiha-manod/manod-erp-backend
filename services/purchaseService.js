@@ -18,21 +18,25 @@ const ensureSchema = async () => {
   if (schemaReady) return;
   try {
     await pool.query(`ALTER TABLE purchase_items ADD COLUMN IF NOT EXISTS product_id INTEGER;`);
+    // PO email revision tracking
+    await pool.query(`ALTER TABLE purchases ADD COLUMN IF NOT EXISTS po_revision INTEGER DEFAULT 0;`);
+    await pool.query(`ALTER TABLE purchases ADD COLUMN IF NOT EXISTS po_last_sent_at TIMESTAMPTZ;`);
+    await pool.query(`ALTER TABLE purchases ADD COLUMN IF NOT EXISTS po_edited_since_sent BOOLEAN DEFAULT FALSE;`);
     schemaReady = true;
   } catch (err) {
-    console.error('purchase_items schema migration warning:', err.message);
+    console.error('purchase schema migration warning:', err.message);
     schemaReady = true;
   }
 };
-
 // ── STOCK IMPACT ──────────────────────────────────────────────────────────────
 // 'apply'   → purchase received, stock goes UP
 // 'reverse' → purchase un-received / deleted, stock goes back DOWN
 
 
 const applyPurchaseStockImpact = async (purchaseId, direction, client = pool) => {
-const purchaseRes = await client.query(`SELECT location_id FROM purchases WHERE id = $1`, [purchaseId]);
-  const locationId = purchaseRes.rows[0]?.location_id || await stockLocationService.getDefaultLocationId(client);
+const purchaseRes = await client.query(`SELECT location_id, industry_id FROM purchases WHERE id = $1`, [purchaseId]);
+  const purchaseIndustryId = purchaseRes.rows[0]?.industry_id || null;
+  const locationId = purchaseRes.rows[0]?.location_id || await stockLocationService.getDefaultLocationId(client, purchaseIndustryId);
 
   const items = await client.query(
     `SELECT product_id, quantity FROM purchase_items WHERE purchase_id = $1 AND product_id IS NOT NULL`,
@@ -42,7 +46,10 @@ const purchaseRes = await client.query(`SELECT location_id FROM purchases WHERE 
     // Skip products that were deleted after this purchase was created —
     // there's nothing to reverse stock against, and failing here would
     // block the user from ever deleting the purchase.
-    const productExists = await client.query(`SELECT 1 FROM products WHERE id = $1`, [item.product_id]);
+    const productExists = await client.query(
+      `SELECT 1 FROM products WHERE id = $1 AND ($2::int IS NULL OR industry_id = $2::int)`,
+      [item.product_id, purchaseIndustryId]
+    );
     if (productExists.rows.length === 0) {
       console.warn(`[applyPurchaseStockImpact] product ${item.product_id} no longer exists — skipping stock ${direction}`);
       continue;
@@ -57,6 +64,30 @@ await stockLocationService.adjustStockAtLocation(client, item.product_id, locati
 };
 
 // ── HELPERS ──────────────────────────────────────────────────────────────────
+
+/**
+ * Rejects a supplier or product IDs that belong to a different industry.
+ * (A product ID that no longer exists is allowed — handled elsewhere.)
+ */
+const assertSameIndustryRefs = async (client, industryId, supplierId, items = []) => {
+  if (supplierId) {
+    const s = await client.query(
+      `SELECT id FROM contacts WHERE id = $1 AND industry_id IS DISTINCT FROM $2`,
+      [supplierId, industryId]
+    );
+    if (s.rows.length > 0) throw new Error('Supplier does not belong to the active industry');
+  }
+  const productIds = items
+    .map(i => parseInt(i.product_id || i.id, 10))
+    .filter(n => Number.isInteger(n));
+  if (productIds.length > 0) {
+    const p = await client.query(
+      `SELECT id FROM products WHERE id = ANY($1::int[]) AND industry_id IS DISTINCT FROM $2`,
+      [productIds, industryId]
+    );
+    if (p.rows.length > 0) throw new Error('One or more products do not belong to the active industry');
+  }
+};
 
 /**
  * Auto-generate the next reference number: PO-0001, PO-0002, …
@@ -127,13 +158,21 @@ const calcFinancials = (body, items) => {
     : discountType === 'Fixed' ? discountAmt : 0;
 
   const taxLabel = body.tax_label || 'None';
-  const taxRates = { 'GST 5%': 0.05, 'GST 12%': 0.12, 'GST 18%': 0.18 };
-  const taxRate  = taxRates[taxLabel] || 0;
+  // Prefer the exact rate the form sends (tax names come from Settings and can
+  // be anything). Fall back to the % written in the label, e.g. "GST 18%".
+  let taxRate = 0;
+  if (body.tax_rate !== undefined && body.tax_rate !== null && body.tax_rate !== '') {
+    taxRate = (parseFloat(body.tax_rate) || 0) / 100;
+  } else {
+    const m = /(\d+(?:\.\d+)?)\s*%/.exec(taxLabel);
+    taxRate = m ? parseFloat(m[1]) / 100 : 0;
+  }
   const taxAmt   = (subtotal - discountValue) * taxRate;
 
   const shipping   = parseFloat(body.shipping_charges) || 0;
   const grandTotal = subtotal - discountValue + taxAmt + shipping;
   const amountPaid = parseFloat(body.amount_paid) || parseFloat(body.payment_amount) || 0;
+  if (amountPaid > grandTotal + 0.01) throw new Error('Amount paid cannot be more than the grand total');
   const paymentDue = Math.max(0, grandTotal - amountPaid);
 
   let paymentStatus = 'Due';
@@ -153,6 +192,7 @@ const calcFinancials = (body, items) => {
 
 // ── FETCH ALL PURCHASES (paginated + filtered) ───────────────────────────────
 const fetchAllPurchases = async (industryId, filters = {}) => {
+  await ensureSchema();
   const {
     page = 1, limit = 25, search = '',
     supplier_id = '', purchase_status = '', payment_status = '',
@@ -167,8 +207,11 @@ const fetchAllPurchases = async (industryId, filters = {}) => {
       p.supplier_id, COALESCE(p.supplier_name, c.name) AS supplier_name,
       p.purchase_status, p.payment_status,
       p.subtotal, p.discount_amount, p.tax_amount, p.shipping_charges,
-      p.grand_total, p.amount_paid, p.payment_due,
+        p.grand_total, p.amount_paid, p.payment_due,
       p.notes, p.pay_term, p.created_at,
+      p.po_revision, p.po_last_sent_at, p.po_edited_since_sent,
+      ${RETURN_SUBQ('total_amount')} AS return_total,
+      ${RETURN_SUBQ('amount_paid')}  AS return_refunded,
       p.added_by,
       COALESCE(u.full_name, u.email, '') AS added_by_name
     FROM purchases p
@@ -228,13 +271,15 @@ const fetchAllPurchases = async (industryId, filters = {}) => {
   q += ` OFFSET $${params.length}`;
 
   const result = await pool.query(q, params);
-  return { rows: result.rows, total };
+  return { rows: result.rows.map(addNet), total };
 };
 
 // ── FETCH ONE PURCHASE (full detail with items + payments) ───────────────────
 const fetchPurchaseById = async (industryId, id) => {
   const purchaseResult = await pool.query(
-    `SELECT p.*, COALESCE(p.supplier_name, c.name) AS supplier_name
+    `SELECT p.*, COALESCE(p.supplier_name, c.name) AS supplier_name,
+            ${RETURN_SUBQ('total_amount')} AS return_total,
+            ${RETURN_SUBQ('amount_paid')}  AS return_refunded
      FROM purchases p
      LEFT JOIN contacts c ON c.id = p.supplier_id
      WHERE p.id = $1 AND p.industry_id = $2`,
@@ -254,7 +299,7 @@ const fetchPurchaseById = async (industryId, id) => {
   );
 
   return {
-    ...purchaseResult.rows[0],
+    ...addNet(purchaseResult.rows[0]),
     items:    items.rows,
     payments: payments.rows,
   };
@@ -269,6 +314,7 @@ const createPurchase = async (industryId, body, userId, userName) => {
 
     const items = Array.isArray(body.items) ? body.items : [];
     if (items.length === 0) throw new Error('At least one product item is required');
+    await assertSameIndustryRefs(client, industryId, body.supplier_id, items);
 
     const referenceNo = body.reference_no?.trim()
       ? body.reference_no.trim()
@@ -286,8 +332,8 @@ const createPurchase = async (industryId, body, userId, userName) => {
    let supplierName = body.supplier_name || null;
     if (!supplierName && body.supplier_id) {
       const sup = await client.query(
-        `SELECT COALESCE(name, contact_name) AS name FROM contacts WHERE id = $1`,
-        [body.supplier_id]
+        `SELECT COALESCE(name, contact_name) AS name FROM contacts WHERE id = $1 AND industry_id = $2`,
+        [body.supplier_id, industryId]
       );
       if (sup.rows.length > 0) supplierName = sup.rows[0].name;
     }
@@ -307,7 +353,7 @@ const createPurchase = async (industryId, body, userId, userName) => {
       if (locRow.rows.length > 0) resolvedLocationId = locRow.rows[0].id;
     }
     if (!resolvedLocationId) {
-      resolvedLocationId = await stockLocationService.getDefaultLocationId(pool);
+      resolvedLocationId = await stockLocationService.getDefaultLocationId(client, industryId);
     }
 
  const purchaseStatus = (() => {
@@ -404,8 +450,8 @@ supplier_id, supplier_name, location, location_id,
         if (pid) {
           await client.query(
             `UPDATE products SET default_supplier_id = COALESCE(default_supplier_id, $1)
-             WHERE id = $2`,
-            [body.supplier_id, pid]
+             WHERE id = $2 AND industry_id = $3`,
+            [body.supplier_id, pid, industryId]
           );
         }
       }
@@ -470,10 +516,10 @@ await client.query('COMMIT');
     // ── Phase 1 GST split (additive, best-effort, post-commit) ──
     try {
       const taxCalcService = require('./taxCalcService');
-      const settings = await taxCalcService.getSettings();
+      const settings = await taxCalcService.getSettings(industryId);
       let supplierState = null;
       if (body.supplier_id) {
-        const sup = await pool.query(`SELECT state FROM contacts WHERE id = $1`, [body.supplier_id]);
+        const sup = await pool.query(`SELECT state FROM contacts WHERE id = $1 AND industry_id = $2`, [body.supplier_id, industryId]);
         supplierState = sup.rows[0]?.state || null;
       }
       const overallRate = fin.subtotal > 0 ? (Number(fin.tax_amount) / Number(fin.subtotal)) * 100 : 0;
@@ -528,6 +574,11 @@ const updatePurchase = async (industryId, id, body, userId, userName) => {
 
     const existing = await client.query(`SELECT * FROM purchases WHERE id = $1 AND industry_id = $2`, [id, industryId]);
     if (existing.rows.length === 0) throw new Error('Purchase not found');
+    await assertSameIndustryRefs(
+      client, industryId,
+      body.supplier_id,
+      Array.isArray(body.items) ? body.items : []
+    );
     const prevStatus = existing.rows[0].purchase_status;
     const oldData = existing.rows[0];
 
@@ -570,7 +621,16 @@ const updatePurchase = async (industryId, id, body, userId, userName) => {
 
     setField('invoice_no',       body.invoice_no);
     setField('purchase_date',    body.purchase_date);
-    setField('location',         body.location);
+      setField('location',         body.location);
+    // Keep location_id in sync with the chosen location name so stock is
+    // reversed/applied against the correct warehouse
+    if (body.location !== undefined && body.location !== oldData.location) {
+      const locRow = await client.query(
+        `SELECT id FROM business_locations WHERE location_name = $1 AND industry_id = $2 LIMIT 1`,
+        [body.location, industryId]
+      );
+      if (locRow.rows.length > 0) setField('location_id', locRow.rows[0].id);
+    }
     setField('purchase_status',  body.purchase_status);
     setField('notes',            body.notes);
     setField('shipping_details', body.shipping_details);
@@ -596,8 +656,9 @@ setField('pay_term',         body.pay_term);
 
     if (sets.length > 0) {
       params.push(id);
+      params.push(industryId);
       await client.query(
-        `UPDATE purchases SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${params.length}`,
+        `UPDATE purchases SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${params.length - 1} AND industry_id = $${params.length}`,
         params
       );
     }
@@ -684,9 +745,15 @@ setField('pay_term',         body.pay_term);
       await applyPurchaseStockImpact(id, 'apply', client);
     }
 
-   await client.query('COMMIT');
+    // If this PO was already emailed to the supplier, flag it so the next
+    // send goes out as a REVISED order
+    if (oldData.po_last_sent_at) {
+      await client.query(`UPDATE purchases SET po_edited_since_sent = TRUE WHERE id = $1`, [id]);
+    }
+
+    await client.query('COMMIT');
     console.log(`✅ Purchase updated: id ${id}`);
-    const updated = await fetchPurchaseById(id);
+    const updated = await fetchPurchaseById(industryId, id);
 
     logAudit({
       userId, userName,
@@ -705,6 +772,201 @@ setField('pay_term',         body.pay_term);
   } finally {
     client.release();
   }
+};
+// Returns linked to a purchase via purchase_ref = reference_no
+const RETURN_SUBQ = (col) => `COALESCE((
+  SELECT SUM(pr.${col}) FROM purchase_returns pr
+  WHERE pr.industry_id = p.industry_id
+    AND LOWER(COALESCE(pr.purchase_ref,'')) = LOWER(p.reference_no)
+), 0)`;
+
+const addNet = (r) => {
+  const grand = +r.grand_total || 0, paid = +r.amount_paid || 0;
+  const rt = +r.return_total || 0,  rf = +r.return_refunded || 0;
+  const bal = grand - rt - (paid - rf);
+  const netStatus = rt > 0
+    ? (bal <= 0 && grand - rt > 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Due')
+    : r.payment_status;
+  return { ...r, payment_status: netStatus, return_total: rt, return_refunded: rf,
+           net_total: grand - rt,
+           net_due: Math.max(0, grand - rt - (paid - rf)),
+           supplier_owes: Math.max(0, -(grand - rt - (paid - rf))) };
+};
+// ── SEND PURCHASE ORDER TO SUPPLIER (email, with revision + payment details) ─
+const sendPurchaseToSupplier = async (industryId, id, userName) => {
+  await ensureSchema();
+  const purchase = await fetchPurchaseById(industryId, id);
+  if (!purchase) throw new Error('Purchase not found');
+
+  const supplierRes = await pool.query(
+    `SELECT name, email FROM contacts WHERE id = $1 AND industry_id IS NOT DISTINCT FROM $2`,
+    [purchase.supplier_id, industryId]
+  );
+  const supplier = supplierRes.rows[0];
+  if (!supplier || !supplier.email) {
+    throw new Error('This supplier has no email address. Add it in Contacts first.');
+  }
+  // Contact "name" can be empty — fall back to the name saved on the purchase
+  const supplierName = (supplier.name && supplier.name.trim()) || purchase.supplier_name || 'Sir / Madam';
+
+  const { getTransporter } = require('./notificationEngine');
+  const transporter = getTransporter();
+  if (!transporter) {
+    throw new Error('Email is not configured on the server (.env needs EMAIL_HOST, EMAIL_USER, EMAIL_PASS)');
+  }
+
+  // ── Revision logic ──
+  const wasSent = !!purchase.po_last_sent_at;
+  let revision = Number(purchase.po_revision) || 0;
+  if (wasSent && purchase.po_edited_since_sent) revision += 1;   // changed version → new revision
+  const isRevision = revision > 0;
+  const isResend = wasSent && !purchase.po_edited_since_sent;    // same version sent again
+
+  // ── Formatting helpers ──
+  const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const money = (v) => Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const qtyFmt = (v) => Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 4 });
+  const dateFmt = (d) => (d ? new Date(d).toLocaleDateString('en-IN') : '');
+  const dateStr = dateFmt(purchase.purchase_date);
+
+  const titleText = isRevision
+    ? `REVISED Purchase Order ${purchase.reference_no} (Rev ${revision})`
+    : `Purchase Order ${purchase.reference_no}`;
+  const subject = isRevision
+    ? `REVISED – Purchase Order ${purchase.reference_no} (Rev ${revision})`
+    : isResend
+      ? `Purchase Order ${purchase.reference_no} (resent)`
+      : `Purchase Order ${purchase.reference_no}`;
+
+  const revisionBanner = isRevision
+    ? `<div style="background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;padding:12px 14px;margin:12px 0;color:#92400e">
+         <b>This is Revision ${revision} of ${esc(purchase.reference_no)}.</b>
+         It replaces all earlier versions of this order. Please disregard previous copies and confirm this revised order.
+       </div>`
+    : '';
+
+  // ── Order details (small 2-column table) ──
+  const detailRow = (label, value) => value
+    ? `<tr><td style="padding:4px 12px 4px 0;color:#6b7280">${label}</td><td style="padding:4px 0"><b>${esc(value)}</b></td></tr>`
+    : '';
+  const detailsHtml = `
+    <table style="border-collapse:collapse;margin:8px 0 16px 0;font-size:14px">
+      ${detailRow('PO Number', purchase.reference_no)}
+      ${detailRow('Date', dateStr)}
+      ${detailRow('Deliver To', purchase.location)}
+      ${detailRow('Payment Terms', purchase.pay_term)}
+      ${detailRow('Supplier Invoice No', purchase.invoice_no)}
+    </table>`;
+
+  // ── Items table ──
+  const cell = 'padding:8px;border:1px solid #e5e7eb';
+  const rowsHtml = purchase.items.map((it, i) => `
+    <tr>
+      <td style="${cell}">${i + 1}</td>
+      <td style="${cell}">${esc(it.product_name)}${it.product_sku ? `<br><small style="color:#6b7280">${esc(it.product_sku)}</small>` : ''}</td>
+      <td style="${cell};text-align:right">${qtyFmt(it.quantity)}</td>
+      <td style="${cell};text-align:right">₹${money(it.unit_cost)}</td>
+      <td style="${cell};text-align:right">₹${money(it.line_total)}</td>
+    </tr>`).join('');
+
+  // ── Totals ──
+  const line = (label, value, extra = '') =>
+    `<p style="text-align:right;margin:4px 0;${extra}">${label}: ${value}</p>`;
+  const totalsHtml = `
+    ${line('Sub Total', '₹' + money(purchase.subtotal))}
+    ${Number(purchase.discount_amount) > 0 ? line('Discount', '−₹' + money(purchase.discount_amount), 'color:#dc2626') : ''}
+    ${Number(purchase.tax_amount) > 0 ? line(`Tax (${esc(purchase.tax_label)})`, '₹' + money(purchase.tax_amount)) : ''}
+    ${Number(purchase.shipping_charges) > 0 ? line('Shipping', '₹' + money(purchase.shipping_charges)) : ''}
+    ${line('<b>Grand Total</b>', '<b>₹' + money(purchase.grand_total) + '</b>', 'font-size:16px')}`;
+
+  // ── Payment summary ──
+  const grand = Number(purchase.grand_total) || 0;
+  const paid = Number(purchase.amount_paid) || 0;
+  const due      = Number(purchase.net_due) || 0;
+  const owes     = Number(purchase.supplier_owes) || 0;
+  const ret      = Number(purchase.return_total) || 0;
+  const refunded = Number(purchase.return_refunded) || 0;
+  const payStatus = owes > 0 ? 'Refund Due'
+    : (purchase.payment_status || (due <= 0 && grand > 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Due'));
+  const statusColor = payStatus === 'Paid' ? '#15803d' : payStatus === 'Partial' ? '#b45309' : '#b91c1c';
+
+  const paymentRows = (purchase.payments || []).slice().reverse().map((p) => `
+    <tr>
+      <td style="${cell}">${esc(dateFmt(p.paid_on))}</td>
+      <td style="${cell}">${esc(p.payment_method || '')}</td>
+      <td style="${cell};text-align:right">₹${money(p.amount)}</td>
+    </tr>`).join('');
+
+  const paymentHtml = `
+    <div style="margin-top:20px;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;background:#f9fafb">
+      <div style="font-weight:bold;margin-bottom:8px">
+        Payment Summary
+        <span style="float:right;font-size:12px;padding:2px 10px;border-radius:12px;color:${statusColor};border:1px solid ${statusColor}">${esc(payStatus)}</span>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:14px">
+        <tr><td style="padding:3px 0">Grand Total</td><td style="text-align:right">₹${money(grand)}</td></tr>
+        ${ret > 0 ? `<tr><td style="padding:3px 0">Less: Returns</td><td style="text-align:right;color:#b45309">−₹${money(ret)}</td></tr>` : ''}
+        <tr><td style="padding:3px 0">Amount Paid</td><td style="text-align:right;color:#15803d"><b>₹${money(paid)}</b></td></tr>
+        ${refunded > 0 ? `<tr><td style="padding:3px 0">Less: Refund received</td><td style="text-align:right;color:#b45309">−₹${money(refunded)}</td></tr>` : ''}
+        <tr><td style="padding:3px 0;border-top:1px solid #e5e7eb">${owes > 0 ? 'Refund due from you' : 'Balance Due'}</td>
+            <td style="text-align:right;border-top:1px solid #e5e7eb;color:${owes > 0 ? '#b45309' : due > 0 ? '#b91c1c' : '#15803d'}"><b>₹${money(owes > 0 ? owes : due)}</b></td></tr>
+      </table>
+      ${paymentRows ? `
+        <table style="border-collapse:collapse;width:100%;margin-top:12px;font-size:13px">
+          <thead>
+            <tr style="background:#f3f4f6">
+              <th style="${cell};text-align:left">Paid On</th>
+              <th style="${cell};text-align:left">Method</th>
+              <th style="${cell};text-align:right">Amount</th>
+            </tr>
+          </thead>
+          <tbody>${paymentRows}</tbody>
+        </table>` : ''}
+    </div>`;
+
+  const html = `
+  <div style="font-family:Arial,sans-serif;max-width:640px;margin:auto;color:#111827;font-size:14px;line-height:1.6">
+    <h2 style="color:#14532d;margin-bottom:4px">${esc(titleText)}</h2>
+    <p style="margin-top:0;color:#6b7280">Manod Technologies</p>
+    ${revisionBanner}
+    <p>Dear ${esc(supplierName)},</p>
+    <p>${isRevision ? 'Please find our revised purchase order below.' : 'Please find our purchase order below.'} Kindly confirm and share the expected delivery date.</p>
+    ${detailsHtml}
+    <table style="border-collapse:collapse;width:100%;margin:16px 0">
+      <thead>
+        <tr style="background:#f3f4f6">
+          <th style="${cell};text-align:left">#</th>
+          <th style="${cell};text-align:left">Product</th>
+          <th style="${cell};text-align:right">Qty</th>
+          <th style="${cell};text-align:right">Unit Cost</th>
+          <th style="${cell};text-align:right">Total</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+    ${totalsHtml}
+    ${paymentHtml}
+    ${purchase.notes ? `<p style="margin-top:16px">Notes: ${esc(purchase.notes)}</p>` : ''}
+    <p style="margin-top:20px">Thank you,<br>${esc(userName || 'Manod Technologies')}</p>
+  </div>`;
+
+  const fromName = process.env.EMAIL_FROM_NAME || 'Manod ERP';
+  await transporter.sendMail({
+    from: `"${fromName}" <${process.env.EMAIL_USER}>`,
+    to: supplier.email,
+    subject,
+    html,
+  });
+
+  // Record what was sent, so the next edit + send becomes the next revision
+  await pool.query(
+    `UPDATE purchases
+        SET po_revision = $1, po_last_sent_at = NOW(), po_edited_since_sent = FALSE
+      WHERE id = $2 AND industry_id IS NOT DISTINCT FROM $3`,
+    [revision, id, industryId]
+  );
+
+  return { sentTo: supplier.email, reference_no: purchase.reference_no, revision, isRevision };
 };
 
 // ── DELETE PURCHASE ──────────────────────────────────────────────────────────
@@ -848,26 +1110,53 @@ const getPurchaseStats = async (industryId) => {
 };
 
 // ── SUPPLIER DROPDOWN (for Add/Edit form) ────────────────────────────────────
-const getSuppliersList = async () => {
+const getSuppliersList = async (industryId) => {
   const result = await pool.query(
     `SELECT id, name, contact_id, mobile, email
      FROM contacts
-     WHERE contact_type IN ('Suppliers', 'Both')
-     ORDER BY name`
+     WHERE contact_type IN ('Suppliers', 'Both') AND industry_id = $1
+     ORDER BY name`,
+    [industryId]
   );
   return result.rows;
 };
 
 // ── PRODUCT SEARCH (for Add Purchase product dropdown) ───────────────────────
-const searchProducts = async (industryId, query = '') => {
+const searchProducts = async (industryId, query = '', supplierId = null, purchaseRef = null) => {
   try {
     const params = [industryId];
-    let q = `
-      SELECT p.*, sup.name AS default_supplier_name
-      FROM products p
-      LEFT JOIN contacts sup ON sup.id = p.default_supplier_id
-      WHERE p.industry_id = $1
-    `;
+    let q;
+    const supId = parseInt(supplierId, 10);
+    if (supId) {
+      // Only products already purchased from this supplier
+      params.push(supId);
+      let refFilter = '';
+      if (purchaseRef) { params.push(purchaseRef); refFilter = 'AND LOWER(pu.reference_no) = LOWER($3)'; }
+      q = `
+        SELECT p.*, sup.name AS default_supplier_name,
+               lp.unit_cost AS last_unit_cost, lp.total_qty AS purchased_qty,
+               lp.last_ref AS last_purchase_ref
+        FROM products p
+        LEFT JOIN contacts sup ON sup.id = p.default_supplier_id
+        JOIN (
+          SELECT DISTINCT ON (pi.product_id)
+                 pi.product_id, pi.unit_cost, pu.reference_no AS last_ref,
+                 SUM(pi.quantity) OVER (PARTITION BY pi.product_id) AS total_qty
+          FROM purchase_items pi
+          JOIN purchases pu ON pu.id = pi.purchase_id
+          WHERE pu.supplier_id = $2 AND pu.industry_id = $1 AND pi.product_id IS NOT NULL ${refFilter}
+          ORDER BY pi.product_id, pu.purchase_date DESC, pi.id DESC
+        ) lp ON lp.product_id = p.id
+        WHERE p.industry_id = $1
+      `;
+    } else {
+      q = `
+        SELECT p.*, sup.name AS default_supplier_name
+        FROM products p
+        LEFT JOIN contacts sup ON sup.id = p.default_supplier_id
+        WHERE p.industry_id = $1
+      `;
+    }
     if (query.trim()) {
       params.push(`%${query.trim()}%`);
       q += ` AND (
@@ -883,7 +1172,9 @@ const searchProducts = async (industryId, query = '') => {
       id:                    p.id,
       name:                  p.name || p.product_name || '',
       sku:                   p.sku  || p.product_sku  || '',
-      default_price:         p.purchase_price_exc_tax || p.purchase_price_inc_tax || 0,
+      default_price:         p.last_unit_cost ?? (p.purchase_price_exc_tax || p.purchase_price_inc_tax || 0),
+      purchased_qty:         p.purchased_qty ?? null,
+      last_purchase_ref:     p.last_purchase_ref || null,
       selling_price:         p.selling_price_exc_tax || 0,
       unit_name:             p.unit || p.unit_name || '',
       default_supplier_id:   p.default_supplier_id || null,
@@ -894,7 +1185,6 @@ const searchProducts = async (industryId, query = '') => {
     return []; // Return empty array — don't crash the server
   }
 };
-
 module.exports = {
   fetchAllPurchases,
   fetchPurchaseById,
@@ -906,4 +1196,5 @@ module.exports = {
   getPurchaseStats,
   getSuppliersList,
   searchProducts,
+  sendPurchaseToSupplier,
 };

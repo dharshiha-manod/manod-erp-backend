@@ -170,7 +170,7 @@ const stats = await purchaseService.getPurchaseStats(req.industryId);
 // ── SUPPLIERS DROPDOWN ───────────────────────────────────────────────────────
 const getSuppliers = async (req, res) => {
   try {
-    const suppliers = await purchaseService.getSuppliersList();
+    const suppliers = await purchaseService.getSuppliersList(req.industryId);
     res.status(200).json({ success: true, suppliers });
   } catch (err) {
     console.error('❌ Get Suppliers Error:', err.message);
@@ -181,7 +181,7 @@ const getSuppliers = async (req, res) => {
 // ── PRODUCTS SEARCH (for Add Purchase product dropdown) ──────────────────────
 const searchProducts = async (req, res) => {
   try {
-   const products = await purchaseService.searchProducts(req.industryId, req.query.q || '');
+   const products = await purchaseService.searchProducts(req.industryId, req.query.q || '', req.query.supplier_id || null, req.query.purchase_ref || null);
     res.status(200).json({ success: true, products: products || [] });
   } catch (err) {
     console.error('❌ Search Products Error:', err.message);
@@ -189,7 +189,22 @@ const searchProducts = async (req, res) => {
     res.status(200).json({ success: true, products: [] });
   }
 };
-
+// ── SEND PURCHASE ORDER TO SUPPLIER (email) ──────────────────────────────────
+const sendToSupplier = async (req, res) => {
+  try {
+    const userName = req.user?.name || req.user?.full_name || req.user?.username || req.user?.email || null;
+    const result = await purchaseService.sendPurchaseToSupplier(req.industryId, req.params.id, userName);
+    res.status(200).json({
+      success: true,
+      message: `Purchase order sent to ${result.sentTo}`,
+      sentTo: result.sentTo,
+    });
+  } catch (err) {
+    console.error('❌ Send To Supplier Error:', err.message);
+    const status = err.message === 'Purchase not found' ? 404 : 400;
+    res.status(status).json({ success: false, error: err.message || 'Failed to send email' });
+  }
+};
 module.exports = {
   getAllPurchases,
   getPurchaseById,
@@ -201,4 +216,5 @@ module.exports = {
   getStats,
   getSuppliers,
   searchProducts,
+  sendToSupplier,
 };

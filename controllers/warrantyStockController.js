@@ -18,7 +18,7 @@ const getAllWarranties = async (req, res) => {
   try {
     const { page = 1, limit = 25, search = '' } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
-    const { warranties, total } = await fetchAllWarranties({ search, limit: parseInt(limit), offset });
+    const { warranties, total } = await fetchAllWarranties(req.industryId, { search, limit: parseInt(limit), offset });
     res.status(200).json({
       success: true, total,
       page: parseInt(page),
@@ -34,7 +34,7 @@ const getAllWarranties = async (req, res) => {
 
 const getWarrantyById = async (req, res) => {
   try {
-    const warranty = await fetchWarrantyById(req.params.id);
+    const warranty = await fetchWarrantyById(req.params.id, req.industryId);
     if (!warranty) return res.status(404).json({ success: false, error: 'Warranty not found' });
     res.status(200).json({ success: true, warranty });
   } catch (err) {
@@ -45,7 +45,7 @@ const getWarrantyById = async (req, res) => {
 
 const addWarranty = async (req, res) => {
   try {
-    const warranty = await createWarranty(req.body);
+    const warranty = await createWarranty(req.industryId, req.body);
     console.log('✅ Warranty created:', warranty.name);
     res.status(201).json({ success: true, message: 'Warranty created successfully', warranty });
   } catch (err) {
@@ -57,7 +57,7 @@ const addWarranty = async (req, res) => {
 
 const editWarranty = async (req, res) => {
   try {
-    const warranty = await updateWarranty(req.params.id, req.body);
+    const warranty = await updateWarranty(req.params.id, req.industryId, req.body);
     console.log('✅ Warranty updated:', warranty.name);
     res.status(200).json({ success: true, message: 'Warranty updated successfully', warranty });
   } catch (err) {
@@ -69,7 +69,7 @@ const editWarranty = async (req, res) => {
 
 const removeWarranty = async (req, res) => {
   try {
-    const warranty = await deleteWarranty(req.params.id);
+    const warranty = await deleteWarranty(req.params.id, req.industryId);
     console.log('✅ Warranty deleted:', warranty.name);
     res.status(200).json({ success: true, message: 'Warranty deleted successfully', warranty });
   } catch (err) {
@@ -92,7 +92,7 @@ const updateStock = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Quantity is required' });
     }
 
-    const product = await setOpeningStock(id, { quantity, type, unit_cost });
+    const product = await setOpeningStock(id, req.industryId, { quantity, type, unit_cost });
     console.log(`✅ Stock updated for product ${id}: qty=${quantity}`);
     res.status(200).json({ success: true, message: 'Stock updated successfully', product });
   } catch (err) {

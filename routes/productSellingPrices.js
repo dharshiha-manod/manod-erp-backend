@@ -1,16 +1,18 @@
 const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../middleware/auth');
+const requireIndustry = require('../middleware/industry');
 const pool = require('../config/database');
 
-// GET all selling-price-group prices for one product
-router.get('/:productId', authenticateToken, async (req, res) => {
+// GET all selling-price-group prices for one product (industry-scoped)
+router.get('/:productId', authenticateToken, requireIndustry, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT product_id, selling_price_group_id, selling_price
-       FROM product_selling_prices
-       WHERE product_id = $1`,
-      [req.params.productId]
+      `SELECT psp.product_id, psp.selling_price_group_id, psp.selling_price
+       FROM product_selling_prices psp
+       JOIN products p ON p.id = psp.product_id AND p.industry_id = $2
+       WHERE psp.product_id = $1`,
+      [req.params.productId, req.industryId]
     );
     res.status(200).json({ success: true, prices: result.rows });
   } catch (err) {

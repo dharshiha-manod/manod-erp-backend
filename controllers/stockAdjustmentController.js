@@ -98,7 +98,7 @@ const getStats = async (req, res) => {
 
 const getProducts = async (req, res) => {
   try {
-    const products = await svc.getProductsList(req.industryId, req.query.search || '');
+    const products = await svc.getProductsList(req.industryId, req.query.search || '', req.query.location || '');
     res.json({ success: true, products });
   } catch (err) {
     console.error('getProducts:', err.message);

@@ -11,17 +11,32 @@
 'use strict';
 
 const pool = require('../config/database');
+const { getContext } = require('./requestContext');
 
-const logActivity = async ({ userId = null, userName = null, module, action, detail = null, req = null, industryId = null }) => {
+// "::1" -> "127.0.0.1", "::ffff:192.168.1.5" -> "192.168.1.5"
+const normalizeIp = (raw) => {
+  if (!raw) return null;
+  let ip = String(raw).trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1') ip = '127.0.0.1';
+  return ip;
+};
+
+const logActivity = async ({ userId = null, userName = null, module, action, detail = null, req = null, industryId = null, ip: ipOverride = null }) => {
+  // Tell autoActivityLog this request already has its own log entry.
+  const reqCtx = getContext();
+  if (reqCtx) reqCtx.logged = true;
   try {
-    const ip = req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req?.socket?.remoteAddress || null;
+    const ip = normalizeIp(
+      ipOverride || req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req?.ip || req?.socket?.remoteAddress || null
+    );
 
     // Industry Workspace Isolation: req.industryId is already set by the
     // requireIndustry middleware on every route that calls logActivity(),
     // so it's captured automatically — no changes needed at any of the
     // existing call sites. Callers without req (e.g. registerService)
     // can still pass industryId explicitly.
-    const resolvedIndustryId = industryId ?? req?.industryId ?? null;
+    const resolvedIndustryId = industryId ?? req?.industryId ?? getContext()?.industryId ?? null;
 
     let resolvedName = userName;
     if (!resolvedName && userId) {

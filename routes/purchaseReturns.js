@@ -33,5 +33,6 @@ router.put('/:id', authenticateToken, requireAnyPermission(EDIT_PURCHASES),   ct
 
 // DELETE /api/purchase-returns/:id
 router.delete('/:id', authenticateToken, requireAnyPermission(DELETE_PURCHASES), ctrl.deleteReturn);
-
+// POST /api/purchase-returns/:id/send-to-supplier
+router.post('/:id/send-to-supplier', authenticateToken, requireAnyPermission(ADD_PURCHASES), ctrl.sendToSupplier);
 module.exports = router;

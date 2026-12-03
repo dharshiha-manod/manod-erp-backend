@@ -93,6 +93,10 @@ const ISOLATED_TABLES = [
   // industry's filtered report (nothing is deleted; they just won't
   // display in the isolated view until re-tagged).
   'activity_logs', 'register_sessions',
+
+  // Industry-isolation fixes (Dec 2026): opening-stock movement log and
+  // per-industry notification templates.
+  'stock_movements', 'notification_templates',
 ];
 const ensureIndustrySchema = async () => {
   if (industrySchemaReady) return;

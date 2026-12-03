@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../middleware/auth');
 const requireIndustry = require('../middleware/industry');
-const { requireAdmin } = require('../middleware/requireAdmin');
+const { requireSuperAdmin } = require('../middleware/requireAdmin');
 const ctrl = require('../controllers/industryController');
 
 router.use(authenticateToken);
@@ -12,10 +12,10 @@ router.use(authenticateToken);
 router.get('/', requireIndustry, ctrl.getIndustries);
 
 // Creating/editing/deleting industry workspaces, and switching between
-// them, are admin-only actions — normal users must never call these.
-router.post('/', requireIndustry, requireAdmin, ctrl.createIndustry);
-router.put('/:id', requireIndustry, requireAdmin, ctrl.updateIndustry);
-router.delete('/:id', requireIndustry, requireAdmin, ctrl.deleteIndustry);
-router.post('/set-active', requireIndustry, requireAdmin, ctrl.setActiveIndustry);
+// them, are Super Admin-only actions.
+router.post('/', requireIndustry, requireSuperAdmin, ctrl.createIndustry);
+router.put('/:id', requireIndustry, requireSuperAdmin, ctrl.updateIndustry);
+router.delete('/:id', requireIndustry, requireSuperAdmin, ctrl.deleteIndustry);
+router.post('/set-active', requireIndustry, requireSuperAdmin, ctrl.setActiveIndustry);
 
 module.exports = router;

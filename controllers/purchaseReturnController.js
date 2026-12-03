@@ -50,7 +50,14 @@ const createReturn = async (req, res) => {
     }
 const ret = await service.createReturn(req.industryId, req.body, userId, userName);
     logActivity({ userId, module: 'Purchase Returns', action: `Created Return ${ret.reference_no || ret.return_no || ret.id}`, detail: `Supplier: ${req.body.supplier_name || req.body.supplier_id || ''}`, req });
-    res.status(201).json({ success: true, message: 'Purchase return created', purchaseReturn: ret });
+    let mail = { sent: false };
+    try {
+      const m = await service.sendReturnToSupplier(req.industryId, ret.id, userName);
+      mail = { sent: true, to: m.sentTo };
+    } catch (e) {
+      mail = { sent: false, error: e.message };   // return save aagum, mail fail aanaalum
+    }
+    res.status(201).json({ success: true, message: 'Purchase return created', purchaseReturn: ret, mail });
   } catch (err) {
     console.error('❌ Create Purchase Return Error:', err.message);
     const status = err.message.includes('already exists') ? 409 : 400;
@@ -101,5 +108,15 @@ const bulkDeleteReturns = async (req, res) => {
     res.status(500).json({ success: false, error: err.message || 'Failed to bulk delete purchase returns' });
   }
 };
-
-module.exports = { getAllReturns, getReturnById, createReturn, updateReturn, deleteReturn, bulkDeleteReturns };
+// POST /api/purchase-returns/:id/send-to-supplier
+const sendToSupplier = async (req, res) => {
+  try {
+    const userName = req.user?.name || req.user?.full_name || req.user?.username || req.user?.email || null;
+    const result = await service.sendReturnToSupplier(req.industryId, req.params.id, userName);
+    res.status(200).json({ success: true, message: `Return notice sent to ${result.sentTo}` });
+  } catch (err) {
+    console.error('❌ Send Return To Supplier Error:', err.message);
+    res.status(400).json({ success: false, error: err.message || 'Failed to send email' });
+  }
+};
+module.exports = { getAllReturns, getReturnById, createReturn, updateReturn, deleteReturn, bulkDeleteReturns, sendToSupplier };
