@@ -324,7 +324,83 @@ const deleteQuotation = async (req, res) => {
     ok(res, { deleted: true });
   } catch (e) { err(res, e, "Failed to delete quotation"); }
 };
+const sendQuotationEmail = async (req, res) => {
+  try {
+    const data = await sellService.getQuotationById(req.industryId, req.params.id);
+    if (!data) return notFound(res, "Quotation not found");
 
+    const customerEmail = req.body?.email || data.email;
+    if (!customerEmail) {
+      return res.status(400).json({ success: false, message: `No email on this quotation for "${data.customer || 'this customer'}". Edit the quotation and add an email first.` });
+    }
+
+    const t = notificationEngine.getTransporter();
+    if (!t) {
+      return res.status(400).json({ success: false, message: "Email is not configured (check EMAIL_HOST / EMAIL_USER / EMAIL_PASS in .env)." });
+    }
+
+    const token = await sellService.ensureQuotationToken(req.industryId, req.params.id);
+    const base  = (process.env.BACKEND_PUBLIC_URL || `http://localhost:${process.env.PORT || 5000}`).replace(/\/$/, '');
+    const link  = (action) => `${base}/public/quotations/${token}?action=${action}`;
+
+    const esc   = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const fmtD  = (d) => { const x = d ? new Date(d) : null; return x && !isNaN(x) ? x.toLocaleDateString('en-IN') : '-'; };
+    const money = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const items = Array.isArray(data.items) ? data.items : [];
+    const cell  = 'padding:10px 8px;border-bottom:1px solid #e5e7eb;';
+    const btn   = (href, label, bg) => `<a href="${href}" style="display:inline-block;background:${bg};color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:bold;margin:4px 6px 4px 0">${label}</a>`;
+
+    const html = `
+<div style="background:#f3f4f6;padding:24px 0;font-family:Arial,sans-serif">
+  <div style="max-width:620px;margin:auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden">
+    <div style="background:#14532d;color:#ffffff;padding:22px 28px">
+      <div style="font-size:20px;font-weight:bold">Manod Technologies</div>
+      <div style="font-size:13px;margin-top:4px;opacity:0.85">Quotation ${esc(data.quotNo)}</div>
+    </div>
+    <div style="padding:28px;color:#111827;font-size:14px;line-height:1.6">
+      <p>Dear ${esc(data.contactPerson || data.customer || 'Customer')},</p>
+      <p>Please find your quotation below. It is valid until <b>${fmtD(data.validUntil)}</b>.</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;margin:16px 0">
+        <tr style="background:#14532d;color:#ffffff">
+          <th style="padding:10px 8px;text-align:left">Item</th>
+          <th style="padding:10px 8px;text-align:right">Qty</th>
+          <th style="padding:10px 8px;text-align:right">Price</th>
+          <th style="padding:10px 8px;text-align:right">Total</th>
+        </tr>
+        ${items.map(i => `<tr>
+          <td style="${cell}">${esc(i.product)}</td>
+          <td style="${cell}text-align:right">${esc(i.qty)}</td>
+          <td style="${cell}text-align:right">${money(i.unit_price ?? i.unitPrice)}</td>
+          <td style="${cell}text-align:right">${money(i.line_total ?? i.lineTotal)}</td>
+        </tr>`).join('')}
+      </table>
+      <table style="width:100%;border-collapse:collapse;margin:8px 0 20px">
+        <tr style="background:#ecfdf5"><td style="padding:10px 8px"><b>Grand Total</b></td><td style="padding:10px 8px;text-align:right;color:#14532d"><b>Rs. ${money(data.grandTotal)}</b></td></tr>
+      </table>
+      ${data.terms ? `<p style="color:#6b7280;font-size:12px"><b>Terms:</b> ${esc(data.terms)}</p>` : ''}
+      <p style="margin-top:24px"><b>Your response:</b></p>
+      <div>
+        ${btn(link('accept'),   'Accept',           '#16a34a')}
+        ${btn(link('revision'), 'Request Revision', '#d97706')}
+        ${btn(link('reject'),   'Reject',           '#dc2626')}
+      </div>
+    </div>
+    <div style="background:#f9fafb;padding:14px 28px;font-size:12px;color:#6b7280;text-align:center">This is an automated email from Manod ERP.</div>
+  </div>
+</div>`;
+
+    const fromName = process.env.EMAIL_FROM_NAME || 'Manod ERP';
+    await t.sendMail({
+      from: `"${fromName}" <${process.env.EMAIL_USER}>`,
+      to: customerEmail,
+      subject: `Quotation ${data.quotNo} from Manod Technologies`,
+      html,
+    });
+
+    await sellService.markQuotationSent(req.industryId, req.params.id);
+    res.json({ success: true, message: `Quotation emailed to ${customerEmail}` });
+  } catch (e) { err(res, e, "Failed to send quotation email"); }
+};
 // ═══════════════════════════════════════════════════════════════
 // SALES RETURNS
 // ═══════════════════════════════════════════════════════════════
@@ -563,7 +639,7 @@ module.exports = {
   // POS
   getAllPOSSales, getPOSSaleById, createPOSSale, updatePOSSale, deletePOSSale,
   // Quotations
-  getAllQuotations, getQuotationById, createQuotation, updateQuotation, deleteQuotation,
+    getAllQuotations, getQuotationById, createQuotation, updateQuotation, deleteQuotation, sendQuotationEmail,
   // Drafts
   getAllDrafts, getDraftById, createDraft, updateDraft, deleteDraft,
   // Returns

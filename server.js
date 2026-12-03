@@ -13,6 +13,11 @@ const app = express();
 app.set('trust proxy', true); // real client IP behind nginx / Render / etc.
 app.set('trust proxy', true); // real client IP behind nginx / Render / etc.
 
+// ── PUBLIC QUOTATION REPLY (customer mail buttons) ────────────
+// Must stay ABOVE cors(): the reply form posts with the backend's own Origin,
+// which is not in allowedOrigins.
+app.use('/public/quotations', require('./routes/publicQuotations'));
+
 // ── MIDDLEWARE ────────────────────────────────────────────────
 const allowedOrigins = [
   'http://localhost:5173',

@@ -258,6 +258,10 @@ salesperson:      row.salesperson,
       grandTotal:    Number(row.grand_total  || 0),
       notes:         row.notes,
       terms:         row.terms,
+      sentAt:         row.sent_at,
+      respondedAt:    row.responded_at,
+      responseSource: row.response_source,
+      responseNote:   row.response_note,
       createdAt:     row.created_at,
       items:         row.items || [],
     };
@@ -1213,8 +1217,8 @@ async function getQuotationById(industryId, id) {
           return [
             quot.id, pid, it.product, it.sku || null,
             it.qty || 1, it.unit || "Pcs", it.unitPrice || 0,
-            it.discount || 0, it.tax || 18,
-            ((it.qty||1)*(it.unitPrice||0))*(1-(it.discount||0)/100)*(1+(it.tax||18)/100),
+            it.discount || 0, it.tax ?? 0,
+            ((it.qty||1)*(it.unitPrice||0))*(1-(it.discount||0)/100)*(1+(it.tax ?? 0)/100),
           ];
         })
       );
@@ -1226,7 +1230,18 @@ async function getQuotationById(industryId, id) {
   async function updateQuotation(industryId, id, data) {
     const { docStatus, notes } = data;
     if (docStatus !== undefined) {
-      await q("UPDATE quotations SET doc_status=$1 WHERE id=$2 AND industry_id=$3", [docStatus, id, industryId]);
+      const isResponse = ["Accepted", "Rejected", "Revision Requested"].includes(docStatus);
+      await q(
+        `UPDATE quotations
+            SET doc_status      = $1::text,
+                responded_at    = CASE WHEN $4::boolean AND doc_status IS DISTINCT FROM $1::text THEN NOW() ELSE responded_at END,
+                response_source = CASE WHEN $4::boolean AND doc_status IS DISTINCT FROM $1::text THEN 'Manual' ELSE response_source END
+          WHERE id = $2 AND industry_id = $3`,
+        [docStatus, id, industryId, isResponse]
+      );
+    }
+    if (notes !== undefined) {
+      await q("UPDATE quotations SET notes=$1 WHERE id=$2 AND industry_id=$3", [notes, id, industryId]);
     }
     return getQuotationById(industryId, id);
   }
@@ -1234,6 +1249,36 @@ async function getQuotationById(industryId, id) {
   async function deleteQuotation(industryId, id) {
     await q("DELETE FROM quotations WHERE id=$1 AND industry_id=$2", [id, industryId]);
     return { deleted: true };
+  }
+    // Makes (or reuses) the private link token for a quotation
+  async function ensureQuotationToken(industryId, id) {
+    const crypto = require("crypto");
+    const { rows } = await q(
+      "SELECT public_token FROM quotations WHERE id=$1 AND industry_id=$2",
+      [id, industryId]
+    );
+    if (!rows[0]) return null;
+    if (rows[0].public_token) return rows[0].public_token;
+    const token = crypto.randomBytes(24).toString("hex");
+    await q(
+      "UPDATE quotations SET public_token=$1 WHERE id=$2 AND industry_id=$3",
+      [token, id, industryId]
+    );
+    return token;
+  }
+
+  // Called only AFTER the email was sent successfully
+  async function markQuotationSent(industryId, id) {
+    await q(
+      `UPDATE quotations
+          SET sent_at = NOW(),
+              responded_at    = CASE WHEN doc_status IN ('Draft','Sent','Revision Requested') THEN NULL ELSE responded_at END,
+              response_source = CASE WHEN doc_status IN ('Draft','Sent','Revision Requested') THEN NULL ELSE response_source END,
+              response_note   = CASE WHEN doc_status IN ('Draft','Sent','Revision Requested') THEN NULL ELSE response_note END,
+              doc_status = CASE WHEN doc_status IN ('Draft','Revision Requested') THEN 'Sent' ELSE doc_status END
+        WHERE id=$1 AND industry_id=$2`,
+      [id, industryId]
+    );
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -1813,7 +1858,8 @@ getAllInvoices, getInvoiceById, createInvoice, updateInvoice, deleteInvoice,
     // POS
     getAllPOSSales, getPOSSaleById, createPOSSale, updatePOSSale, deletePOSSale,
     // Quotations
-    getAllQuotations, getQuotationById, createQuotation, updateQuotation, deleteQuotation,
+     getAllQuotations, getQuotationById, createQuotation, updateQuotation, deleteQuotation,
+    ensureQuotationToken, markQuotationSent,
     // Drafts
     getAllDrafts, getDraftById, createDraft, updateDraft, deleteDraft,
     // Returns

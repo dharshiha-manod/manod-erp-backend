@@ -90,6 +90,21 @@ async function seedDefaultLeaveTypes() {
 // NEW
 async function ensureHrmSchema() {
   if (hrmSchemaReady) return;
+  // Per-statement safe runner: one failing step is logged and skipped
+  // instead of aborting every migration step after it.
+  const pool = {
+    query: async (sql, params) => {
+      try {
+        return await require('../config/database').query(sql, params);
+      } catch (e) {
+        console.error(
+          '[HRM schema] step failed:', e.message,
+          '\n   SQL:', String(sql).replace(/\s+/g, ' ').trim().slice(0, 160)
+        );
+        return { rows: [], rowCount: 0 };
+      }
+    },
+  };
   try {
     // Industry Workspace isolation for Payroll (self-healing, additive only)
     await pool.query(`ALTER TABLE hrm_payroll ADD COLUMN IF NOT EXISTS industry_id INTEGER REFERENCES industries(id) ON DELETE SET NULL;`);
@@ -966,29 +981,31 @@ async function createPayroll(industryId, { employee_name, employee_id, departmen
 
 // ── PAYROLL PROCESSING ENGINE ────────────────────────────────
 // NEW
-async function fetchEligibleEmployeesForRun(monthYear) {
+async function fetchEligibleEmployeesForRun(industryId, monthYear) {
   await ensureHrmSchema();
   const { rows } = await pool.query(
     `SELECT u.id::text AS id, u.full_name, u.email, u.payroll_group_id, pg.name AS payroll_group_name, 'user' AS source
      FROM users u
      JOIN hrm_payroll_groups pg ON pg.id = u.payroll_group_id
      WHERE u.payroll_group_id IS NOT NULL
+       AND u.industry_id = $2
        AND u.id::text NOT IN (
          SELECT employee_id::text FROM hrm_payroll
-         WHERE month_year = $1 AND employee_id IS NOT NULL AND employee_source = 'user'
+         WHERE month_year = $1 AND industry_id = $2 AND employee_id IS NOT NULL AND employee_source = 'user'
        )
      UNION ALL
      SELECT e.id::text AS id, e.full_name, NULL AS email, e.payroll_group_id, pg.name AS payroll_group_name, 'employee' AS source
      FROM hrm_employees e
      JOIN hrm_payroll_groups pg ON pg.id = e.payroll_group_id
      WHERE e.payroll_group_id IS NOT NULL
+       AND e.industry_id = $2
        AND e.linked_user_id IS NULL
        AND e.id::text NOT IN (
          SELECT employee_id::text FROM hrm_payroll
-         WHERE month_year = $1 AND employee_id IS NOT NULL AND employee_source = 'employee'
+         WHERE month_year = $1 AND industry_id = $2 AND employee_id IS NOT NULL AND employee_source = 'employee'
        )
     ORDER BY full_name`,
-    [monthYear]
+    [monthYear, industryId]
   );
   return rows;
 }

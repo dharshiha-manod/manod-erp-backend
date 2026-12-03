@@ -60,6 +60,7 @@ router.get('/quotations/:id',  authenticateToken, requireIndustry, requireAnyPer
 router.post('/quotations',     authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.createQuotation);
 router.put('/quotations/:id',  authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.updateQuotation);
 router.delete('/quotations/:id', authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.deleteQuotation);
+router.post('/quotations/:id/send-email', authenticateToken, requireIndustry, requireAnyPermission(VIEW_SELL), ctrl.sendQuotationEmail);
 // ═══════════════════════════════════════════════════════════════
 // DRAFTS  → /api/sales-drafts
 // ═══════════════════════════════════════════════════════════════
