@@ -657,7 +657,7 @@ const createWorkOrder = async (industryId, data) => {
 };
 
 const updateWorkOrder = async (industryId, id, data) => {
-  const {
+  let {
     wo_number, product_id, product_name, quantity, unit, bom_id,
     start_date, end_date, priority, status, assigned_team, progress, notes,
     resource_ids = [], machine_ids = [],
@@ -669,8 +669,17 @@ const updateWorkOrder = async (industryId, id, data) => {
   try {
     await client.query('BEGIN');
 
-    const existing = await client.query('SELECT id FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [id, industryId]);
+    const existing = await client.query('SELECT id, flow_mode, quantity, product_id, bom_id, status, progress, rm_issued_at FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [id, industryId]);
     if (!existing.rows[0]) throw new Error('Work order not found');
+    const ex = existing.rows[0];
+    if (ex.flow_mode === 'routed') {
+      // Stage engine owns status/progress. Plan-defining fields are frozen once stages exist.
+      if (parseFloat(quantity) !== parseFloat(ex.quantity) || String(product_id) !== String(ex.product_id) || String(bom_id || '') !== String(ex.bom_id || '')) {
+        throw new Error('Product, BOM and quantity cannot be changed on a Work Order that already has a routing.');
+      }
+      status = ex.status;
+      progress = ex.progress;
+    }
 
     const prodCheck = await client.query('SELECT id FROM products WHERE id=$1 AND industry_id=$2', [product_id, industryId]);
     if (!prodCheck.rows[0]) throw new Error('Selected product does not belong to the active workspace');
@@ -706,6 +715,10 @@ const updateWorkOrder = async (industryId, id, data) => {
 };
 
 const deleteWorkOrder = async (industryId, id) => {
+  const chk = await pool.query('SELECT flow_mode, rm_issued_at, wo_number FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [id, industryId]);
+  if (chk.rows[0]?.flow_mode === 'routed' && chk.rows[0].rm_issued_at) {
+    throw new Error(`${chk.rows[0].wo_number} already has raw material issued / stage history and cannot be deleted.`);
+  }
   const r = await pool.query('DELETE FROM mfg_work_orders WHERE id=$1 AND industry_id=$2 RETURNING id, wo_number', [id, industryId]);
   if (!r.rows[0]) throw new Error('Work order not found');
   logActivity({ module: 'Manufacturing', action: `Deleted Work Order ${r.rows[0].wo_number}` });
@@ -870,6 +883,15 @@ const createPurchaseOrderFromShortfall = async (industryId, woId, userId) => {
   };
 };
 
+// Routed Work Orders move stock stage-by-stage (stage tracking + final QC),
+// so the old single-shot start/finish/production-entry paths must not run
+// on them — otherwise finished goods would be posted twice.
+const _assertLegacyFlow = (wo) => {
+  if (wo && wo.flow_mode === 'routed') {
+    throw new Error(`${wo.wo_number} uses stage-wise production (routing). Use the stage tracking screen instead of Start/Finish.`);
+  }
+};
+
 const startProductionRun = async (industryId, woId) => {
   const client = await pool.connect();
   try {
@@ -877,6 +899,7 @@ const startProductionRun = async (industryId, woId) => {
     const woRes = await client.query('SELECT * FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [woId, industryId]);
     const wo = woRes.rows[0];
     if (!wo) throw new Error('Work order not found');
+    _assertLegacyFlow(wo);
 
     const machineIds  = await _getWoMachineIds(client, woId);
     const resourceIds = await _getWoResourceIds(client, woId);
@@ -910,6 +933,7 @@ const finishProductionRun = async (industryId, woId, payload = {}) => {
     const woRes = await client.query('SELECT * FROM mfg_work_orders WHERE id=$1 AND industry_id=$2 FOR UPDATE', [woId, industryId]);
     const wo = woRes.rows[0];
     if (!wo) throw new Error('Work order not found');
+    _assertLegacyFlow(wo);
     if (!wo.product_id) throw new Error('This work order has no linked product — cannot record production.');
 
     const confirmedQuantity = payload.quantity !== undefined && payload.quantity !== null && payload.quantity !== ''
@@ -1008,7 +1032,8 @@ await client.query('COMMIT');
 const autoFinishOverdueWorkOrders = async () => {
   const { rows } = await pool.query(
     `SELECT id, wo_number, industry_id FROM mfg_work_orders
-     WHERE status = 'in_progress' AND end_date IS NOT NULL AND end_date < CURRENT_DATE`
+     WHERE status = 'in_progress' AND end_date IS NOT NULL AND end_date < CURRENT_DATE
+       AND COALESCE(flow_mode,'legacy') = 'legacy'`
   );
   for (const wo of rows) {
     try {
@@ -1087,7 +1112,7 @@ const fetchProduction = (industryId) =>
 const _syncWorkOrderProgress = async (client, productId, industryId) => {
   if (!productId) return;
   const woRes = await client.query(
-    `SELECT * FROM mfg_work_orders WHERE product_id=$1 AND industry_id=$2 AND status != 'completed' ORDER BY created_at ASC LIMIT 1`,
+    `SELECT * FROM mfg_work_orders WHERE product_id=$1 AND industry_id=$2 AND status != 'completed' AND COALESCE(flow_mode,'legacy')='legacy' ORDER BY created_at ASC LIMIT 1`,
     [productId, industryId]
   );
   const wo = woRes.rows[0];
@@ -1106,6 +1131,16 @@ const _syncWorkOrderProgress = async (client, productId, industryId) => {
     'UPDATE mfg_work_orders SET progress=$1, status=$2, updated_at=NOW() WHERE id=$3',
     [pct, newStatus, wo.id]
   );
+};
+
+// Production rows written by the stage engine are the audit-backed result of stage
+// tracking; editing/deleting them here would reverse RM/FG stock a second time.
+const _assertProductionNotRouted = async (client, prodRow, industryId) => {
+  if (!prodRow.wo_id) return;
+  const w = await client.query('SELECT wo_number, flow_mode FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [prodRow.wo_id, industryId]);
+  if (w.rows[0]?.flow_mode === 'routed') {
+    throw new Error(`This production entry belongs to ${w.rows[0].wo_number} (stage-wise production) and cannot be edited or deleted here.`);
+  }
 };
 
 const createProduction = async (industryId, data) => {
@@ -1164,6 +1199,10 @@ const createProduction = async (industryId, data) => {
 
   const refNo = ref_no || await nextRef(client, 'mfg_production', 'PRD', industryId);
     const woId = data.wo_id || null;
+    if (woId) {
+      const woChk = await client.query('SELECT wo_number, flow_mode FROM mfg_work_orders WHERE id=$1 AND industry_id=$2', [woId, industryId]);
+      _assertLegacyFlow(woChk.rows[0]);
+    }
 
     const insertRes = await client.query(
       `INSERT INTO mfg_production
@@ -1212,6 +1251,7 @@ const updateProduction = async (industryId, id, data) => {
     const existingRes = await client.query('SELECT * FROM mfg_production WHERE id=$1 AND industry_id=$2', [id, industryId]);
     const existing = existingRes.rows[0];
     if (!existing) throw new Error('Production record not found');
+    await _assertProductionNotRouted(client, existing, industryId);
 
     await _reverseProductionStock(client, existing, industryId);
 
@@ -1283,13 +1323,14 @@ const deleteProduction = async (industryId, id) => {
     const existingRes = await client.query('SELECT * FROM mfg_production WHERE id=$1 AND industry_id=$2', [id, industryId]);
     const existing = existingRes.rows[0];
     if (!existing) throw new Error('Production record not found');
+    await _assertProductionNotRouted(client, existing, industryId);
 
     await _reverseProductionStock(client, existing, industryId);
     await client.query('DELETE FROM mfg_production WHERE id=$1', [id]);
 
     if (existing.product_id) {
       const woRes = await client.query(
-        `SELECT * FROM mfg_work_orders WHERE product_id=$1 AND industry_id=$2 AND status != 'planned' ORDER BY created_at ASC LIMIT 1`,
+        `SELECT * FROM mfg_work_orders WHERE product_id=$1 AND industry_id=$2 AND status != 'planned' AND COALESCE(flow_mode,'legacy')='legacy' ORDER BY created_at ASC LIMIT 1`,
         [existing.product_id, industryId]
       );
       const wo = woRes.rows[0];
@@ -1846,6 +1887,7 @@ const fetchCostVariance = async (industryId, from, to) => {
 
 // ─────────────────────────────────────────────────────────────
 module.exports = {
+  _nextRef: nextRef,            // used by mfgStageService (same ref numbering)
   autoFinishOverdueWorkOrders,
   // Plans
   fetchPlans, createPlan, updatePlan, deletePlan,

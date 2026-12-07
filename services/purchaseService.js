@@ -1179,6 +1179,7 @@ const searchProducts = async (industryId, query = '', supplierId = null, purchas
       unit_name:             p.unit || p.unit_name || '',
       default_supplier_id:   p.default_supplier_id || null,
       default_supplier_name: p.default_supplier_name || '',
+      custom_fields:         p.custom_fields || null,
     }));
   } catch (err) {
     console.error('Product search error:', err.message);

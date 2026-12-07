@@ -148,4 +148,94 @@ router.get("/reports/cost-variance", authenticateToken, (req, res) =>
   send(res, svc.fetchCostVariance(req.industryId, req.query.from, req.query.to))
 );
 
+// ══════════════════════════════════════════════════════════════════
+// MANUFACTURING ENGINE — masters (operations, routings, reasons, templates)
+// Additive: nothing above this line was changed.
+// ══════════════════════════════════════════════════════════════════
+const engine = require("../services/mfgEngineService");
+
+router.get("/engine/settings",          authenticateToken, (req, res) => send(res, engine.fetchSettings(req.industryId)));
+
+router.get("/engine/templates",         authenticateToken, (req, res) => send(res, engine.fetchTemplates(req.industryId)));
+router.post("/engine/templates/:code/apply", authenticateToken, (req, res) => send(res, engine.applyTemplate(req.industryId, req.params.code)));
+
+router.get("/engine/operations",        authenticateToken, (req, res) => send(res, engine.fetchOperations(req.industryId)));
+router.post("/engine/operations",       authenticateToken, (req, res) => send(res, engine.createOperation(req.industryId, req.body)));
+router.put("/engine/operations/:id",    authenticateToken, (req, res) => send(res, engine.updateOperation(req.industryId, req.params.id, req.body)));
+router.delete("/engine/operations/:id", authenticateToken, (req, res) => send(res, engine.deleteOperation(req.industryId, req.params.id)));
+
+router.get("/engine/reject-reasons",        authenticateToken, (req, res) => send(res, engine.fetchRejectReasons(req.industryId)));
+router.post("/engine/reject-reasons",       authenticateToken, (req, res) => send(res, engine.createRejectReason(req.industryId, req.body)));
+router.delete("/engine/reject-reasons/:id", authenticateToken, (req, res) => send(res, engine.deleteRejectReason(req.industryId, req.params.id)));
+
+router.get("/engine/routings",        authenticateToken, (req, res) => send(res, engine.fetchRoutings(req.industryId)));
+router.get("/engine/routings/:id",    authenticateToken, (req, res) => send(res, engine.fetchRoutingById(req.industryId, req.params.id)));
+router.post("/engine/routings",       authenticateToken, (req, res) => send(res, engine.createRouting(req.industryId, req.body)));
+router.put("/engine/routings/:id",    authenticateToken, (req, res) => send(res, engine.updateRouting(req.industryId, req.params.id, req.body)));
+router.delete("/engine/routings/:id", authenticateToken, (req, res) => send(res, engine.deleteRouting(req.industryId, req.params.id)));
+
+// ── Routed Work Orders: stages, WIP, QC, FG posting, audit, reports ──
+const stage = require("../services/mfgStageService");
+const _u = (req) => ({ id: req.user?.id || req.user?.userId || null });
+
+router.post("/engine/work-orders",                    authenticateToken, (req, res) => send(res, stage.createRoutedWorkOrder(req.industryId, req.body, _u(req))));
+router.get("/engine/work-orders/:id",                 authenticateToken, (req, res) => send(res, stage.fetchWorkOrderDetail(req.industryId, req.params.id)));
+router.post("/engine/work-orders/:id/attach-routing", authenticateToken, (req, res) => send(res, stage.attachRouting(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/engine/work-orders/:id/issue-materials",authenticateToken, (req, res) => send(res, stage.issueMaterials(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/engine/work-orders/:id/return-material",authenticateToken, (req, res) => send(res, stage.returnMaterial(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/engine/work-orders/:id/post-fg",        authenticateToken, (req, res) => send(res, stage.postFinishedGoods(req.industryId, req.params.id, _u(req))));
+router.get("/engine/work-orders/:id/audit",           authenticateToken, (req, res) => send(res, stage.fetchAudit(req.industryId, req.params.id)));
+router.get("/engine/work-orders/:id/ledger",          authenticateToken, (req, res) => send(res, stage.fetchLedger(req.industryId, req.params.id)));
+
+router.post("/engine/wo-operations/:opId/start",  authenticateToken, (req, res) => send(res, stage.startStage(req.industryId, req.params.opId, req.body, _u(req))));
+router.post("/engine/wo-operations/:opId/update", authenticateToken, (req, res) => send(res, stage.updateStage(req.industryId, req.params.opId, req.body, _u(req))));
+router.post("/engine/wo-operations/:opId/qc",     authenticateToken, (req, res) => send(res, stage.recordQC(req.industryId, req.params.opId, req.body, _u(req))));
+router.get("/engine/wo-operations/:opId/logs",    authenticateToken, (req, res) => send(res, stage.fetchStageLogs(req.industryId, req.params.opId)));
+
+router.get("/engine/wip-board", authenticateToken, (req, res) => send(res, stage.fetchWipBoard(req.industryId)));
+router.get("/engine/reports",   authenticateToken, (req, res) => send(res, stage.fetchEngineReports(req.industryId, req.query.from, req.query.to)));
+
+// ══════════════════════════════════════════════════════════════════
+// JOB ORDERS + DESIGN APPROVAL (Printing & Packaging)
+// ══════════════════════════════════════════════════════════════════
+const jobs   = require("../services/mfgJobService");
+const path   = require("path");
+const fs     = require("fs");
+const multer = require("multer");
+
+const JOB_UPLOAD_DIR = path.join(__dirname, "..", "uploads", "job-designs");
+fs.mkdirSync(JOB_UPLOAD_DIR, { recursive: true });
+const jobUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, JOB_UPLOAD_DIR),
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9.\-_]/g, "_")}`),
+  }),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (req, file, cb) =>
+    /\.(pdf|png|jpe?g|webp|ai|psd|cdr|eps)$/i.test(file.originalname)
+      ? cb(null, true) : cb(new Error("Allowed files: PDF, PNG, JPG, WEBP, AI, PSD, CDR, EPS")),
+});
+
+router.get("/jobs",               authenticateToken, (req, res) => send(res, jobs.fetchJobs(req.industryId)));
+router.post("/jobs/plan",         authenticateToken, (req, res) => send(res, jobs.plan(req.industryId, req.body)));
+router.get("/jobs/:id",           authenticateToken, (req, res) => send(res, jobs.fetchJobDetail(req.industryId, req.params.id)));
+router.post("/jobs",              authenticateToken, (req, res) => send(res, jobs.createJob(req.industryId, req.body, _u(req))));
+router.put("/jobs/:id",           authenticateToken, (req, res) => send(res, jobs.updateJob(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/jobs/:id/cancel",   authenticateToken, (req, res) => send(res, jobs.cancelJob(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/jobs/:id/send",     authenticateToken, (req, res) => send(res, jobs.sendForApproval(req.industryId, req.params.id, _u(req))));
+router.post("/jobs/:id/decision", authenticateToken, (req, res) => send(res, jobs.decideDesign(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/jobs/:id/release",  authenticateToken, (req, res) => send(res, jobs.release(req.industryId, req.params.id, req.body, _u(req))));
+
+// New design version (multipart: file + notes)
+router.post("/jobs/:id/designs", authenticateToken, (req, res) => {
+  jobUpload.single("file")(req, res, (err) => {
+    if (err) return res.status(400).json({ message: err.message });
+    send(res, jobs.addDesign(req.industryId, req.params.id, {
+      file_name: req.file ? req.file.originalname : null,
+      file_url:  req.file ? `/uploads/job-designs/${req.file.filename}` : null,
+      notes:     req.body?.notes,
+    }, _u(req)));
+  });
+});
+
 module.exports = router;
