@@ -330,7 +330,6 @@ const sendForApproval = async (industryId, id, user) => {
 const decideDesign = async (industryId, id, { decision, approved_by, channel, remarks } = {}, user) => {
   await ensureJobSchema();
   if (!['approved', 'revision'].includes(decision)) throw new Error("Decision must be 'approved' or 'revision'.");
-  if (decision === 'approved' && !String(approved_by || '').trim()) throw new Error('Enter who at the customer approved the design.');
   if (decision === 'revision' && !String(remarks || '').trim()) throw new Error('Enter what the customer wants changed.');
   const client = await pool.connect();
   try {
@@ -340,18 +339,20 @@ const decideDesign = async (industryId, id, { decision, approved_by, channel, re
     const d = (await client.query(`SELECT * FROM mfg_job_designs WHERE job_id=$1 AND status='sent' ORDER BY version DESC LIMIT 1`, [id])).rows[0];
     if (!d) throw new Error('No design version is awaiting approval.');
     const uname = await _userName(client, user?.id);
+    // Simple flow: the admin who clicks Approve is the approver unless a customer contact is typed in
+    const approver = String(approved_by || '').trim() || uname || 'Admin';
     await client.query(
       `UPDATE mfg_job_designs SET status=$1, decided_at=NOW(), approved_by=$2, channel=$3, remarks=$4, logged_by_name=$5 WHERE id=$6`,
-      [decision, approved_by || null, channel || null, remarks || null, uname, d.id]);
+      [decision, decision === 'approved' ? approver : null, channel || null, remarks || null, uname, d.id]);
     await client.query(
       `UPDATE mfg_job_orders SET status=$1, approved_at=${decision === 'approved' ? 'NOW()' : 'NULL'}, updated_at=NOW() WHERE id=$2`,
       [decision === 'approved' ? 'approved' : 'revision', id]);
     await _event(client, industryId, id, decision === 'approved' ? 'APPROVED' : 'REVISION',
       decision === 'approved'
-        ? `Design v${d.version} approved by ${approved_by}${channel ? ` via ${channel}` : ''}`
+        ? `Design v${d.version} approved by ${approver}${channel ? ` via ${channel}` : ''}`
         : `Design v${d.version}: revision requested — ${remarks}`, uname);
     await client.query('COMMIT');
-    logActivity({ module: 'Manufacturing', action: `Job ${job.job_no} design v${d.version} ${decision}`, detail: approved_by || remarks || '' });
+    logActivity({ module: 'Manufacturing', action: `Job ${job.job_no} design v${d.version} ${decision}`, detail: (decision === 'approved' ? approver : remarks) || '' });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
   return fetchJobDetail(industryId, id);
 };
