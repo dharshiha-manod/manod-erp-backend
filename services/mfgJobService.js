@@ -87,6 +87,7 @@ const ensureJobSchema = async () => {
     CREATE INDEX IF NOT EXISTS idx_mfg_designs_job ON mfg_job_designs(job_id);
     CREATE INDEX IF NOT EXISTS idx_mfg_events_job  ON mfg_job_events(job_id);
     ALTER TABLE mfg_work_orders ADD COLUMN IF NOT EXISTS job_id TEXT;
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS sheet_type VARCHAR(10) NOT NULL DEFAULT 'full';   -- full | half (full sheet cut into 2 at the Cutting stage)
   `);
   schemaReady = true;
 };
@@ -117,12 +118,27 @@ const _lockJob = async (client, industryId, id) => {
 
 // ── planning ──────────────────────────────────────────────────────
 // Pure maths (exported for tests)
-const calcSheets = ({ qty_boxes, ups, wastage_pct }) => {
+// sheets_* are always FULL BOARD SHEETS (what comes out of stock).
+// Half-sheet job: ups = boxes per HALF sheet; each full sheet is cut into 2 at the Cutting stage.
+const calcSheets = ({ qty_boxes, ups, wastage_pct, sheet_type }) => {
   const q = n(qty_boxes), u = Math.max(1, Math.floor(n(ups, 1))), w = n(wastage_pct);
-  if (!(q > 0)) return { sheets_net: 0, sheets_gross: 0, wastage_sheets: 0 };
-  const net = Math.ceil(q / u);
-  const gross = Math.ceil(net * (1 + w / 100));
-  return { sheets_net: net, sheets_gross: gross, wastage_sheets: gross - net };
+  const half = sheet_type === 'half';
+  if (!(q > 0)) return { sheets_net: 0, sheets_gross: 0, wastage_sheets: 0, printed_sheets: 0, sheet_type: half ? 'half' : 'full' };
+  const netP = Math.ceil(q / u);                              // sheets that go through the press
+  const grossP = Math.ceil(netP * (1 + w / 100));
+  if (!half) return { sheets_net: netP, sheets_gross: grossP, wastage_sheets: grossP - netP, printed_sheets: grossP, sheet_type: 'full' };
+  const net = Math.ceil(netP / 2), gross = Math.ceil(grossP / 2);
+  return { sheets_net: net, sheets_gross: gross, wastage_sheets: gross - net, printed_sheets: grossP, sheet_type: 'half' };
+};
+
+// "3 Grs 93 Sheet" — same style Tally shows
+const packText = (total, per, label) => {
+  const t = Math.round(n(total));
+  if (!(per > 0)) return `${t} Sheet`;
+  const p = Math.floor(t / per), l = t - p * per, parts = [];
+  if (p || !l) parts.push(`${p} ${label || 'Pkt'}`);
+  if (l) parts.push(`${l} Sheet`);
+  return parts.join(' ');
 };
 
 const plan = async (industryId, data = {}) => {
@@ -147,7 +163,8 @@ const plan = async (industryId, data = {}) => {
         const split = sheetsToBundles(base.sheets_gross, packSheets);
         out.bundles = split.bundles;
         out.loose_sheets = split.loose;
-        out.bundle_label = split.label;            // e.g. "10 bundle + 94 loose sheets"
+        out.pack_label = cf.pack_label || 'Pkt';
+        out.bundle_label = packText(base.sheets_gross, packSheets, out.pack_label);   // e.g. "10 Grs 94 Sheet"
         if (packKg > 0) out.kg = r2(base.sheets_gross * packKg / packSheets);
       }
     }
@@ -226,12 +243,12 @@ const createJob = async (industryId, d, user) => {
     const r = await client.query(
       `INSERT INTO mfg_job_orders
         (industry_id, job_no, job_name, customer_id, customer_name, box_size, colours, finishing,
-         product_id, board_product_id, qty_boxes, ups, wastage_pct, routing_id, delivery_date, priority, notes, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *`,
+         product_id, board_product_id, qty_boxes, ups, wastage_pct, routing_id, delivery_date, priority, notes, created_by, sheet_type)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *`,
       [industryId, jobNo, String(d.job_name).trim(), d.customer_id || null, d.customer_name || null,
        d.box_size || null, d.colours || null, d.finishing || null, d.product_id || null, d.board_product_id || null,
        n(d.qty_boxes), Math.floor(n(d.ups, 1)), n(d.wastage_pct, 5), d.routing_id || null,
-       d.delivery_date || null, d.priority || 'medium', d.notes || null, user?.id || null]);
+       d.delivery_date || null, d.priority || 'medium', d.notes || null, user?.id || null, d.sheet_type === 'half' ? 'half' : 'full']);
     await _event(client, industryId, r.rows[0].id, 'CREATED', `${jobNo} created`, uname);
     await client.query('COMMIT');
     logActivity({ module: 'Manufacturing', action: `Created Job Order ${jobNo}`, detail: `${r.rows[0].job_name} × ${r.rows[0].qty_boxes}` });
@@ -252,16 +269,18 @@ const updateJob = async (industryId, id, d, user) => {
     // Changing the box/print spec after approval would invalidate the approved artwork.
     const specChanged = job.status === 'approved' && (
       n(d.ups, 1) !== n(job.ups) || String(d.box_size || '') !== String(job.box_size || '') ||
-      String(d.colours || '') !== String(job.colours || '') || String(d.finishing || '') !== String(job.finishing || ''));
+      String(d.colours || '') !== String(job.colours || '') || String(d.finishing || '') !== String(job.finishing || '') ||
+      (d.sheet_type === 'half' ? 'half' : 'full') !== (job.sheet_type || 'full'));
     if (specChanged) throw new Error('Box size / colours / finishing / ups cannot be changed after approval. Request a revision first.');
     await client.query(
       `UPDATE mfg_job_orders SET job_name=$1, customer_id=$2, customer_name=$3, box_size=$4, colours=$5, finishing=$6,
               product_id=$7, board_product_id=$8, qty_boxes=$9, ups=$10, wastage_pct=$11, routing_id=$12,
-              delivery_date=$13, priority=$14, notes=$15, updated_at=NOW()
-        WHERE id=$16 AND industry_id=$17`,
+              delivery_date=$13, priority=$14, notes=$15, sheet_type=$16, updated_at=NOW()
+        WHERE id=$17 AND industry_id=$18`,
       [String(d.job_name).trim(), d.customer_id || null, d.customer_name || null, d.box_size || null, d.colours || null,
        d.finishing || null, d.product_id || null, d.board_product_id || null, n(d.qty_boxes), Math.floor(n(d.ups, 1)),
-       n(d.wastage_pct, 5), d.routing_id || null, d.delivery_date || null, d.priority || 'medium', d.notes || null, id, industryId]);
+       n(d.wastage_pct, 5), d.routing_id || null, d.delivery_date || null, d.priority || 'medium', d.notes || null,
+       d.sheet_type === 'half' ? 'half' : 'full', id, industryId]);
     await _event(client, industryId, id, 'EDITED', 'Job details updated', uname);
     await client.query('COMMIT');
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
@@ -378,6 +397,15 @@ const release = async (industryId, id, { routing_id } = {}, user) => {
     if (!hasDie) throw new Error(`This job has ${job.ups} ups per sheet, so the routing must include Die Punching. Pick a routing with a die stage.`);
   }
 
+  // Half-sheet job: the routing must START with Cutting (1 full sheet -> 2 half sheets)
+  const isHalf = job.sheet_type === 'half';
+  if (isHalf) {
+    const hasCut = (await pool.query(
+      `SELECT 1 FROM mfg_routing_steps s JOIN mfg_operations o ON o.id=s.operation_id
+        WHERE s.routing_id=$1 AND s.industry_id=$2 AND o.code='CUT' LIMIT 1`, [routingId, industryId])).rows[0];
+    if (!hasCut) throw new Error('This job uses HALF sheets, so the routing must include the Cutting stage. Pick a routing that starts with Cutting.');
+  }
+
   const pl = calcSheets(job);
   // Idempotent: if an earlier release created the Work Order but did not finish, reuse it
   const prior = (await pool.query('SELECT id, wo_number FROM mfg_work_orders WHERE job_id=$1 AND industry_id=$2 LIMIT 1', [String(id), industryId])).rows[0];
@@ -387,7 +415,7 @@ const release = async (industryId, id, { routing_id } = {}, user) => {
     quantity: n(job.qty_boxes),
     unit: 'pcs',
     routing_id: routingId,
-    uom_overrides: { DIE: Math.max(1, Math.floor(n(job.ups, 1))) },   // boxes per sheet for THIS job
+    uom_overrides: { DIE: Math.max(1, Math.floor(n(job.ups, 1))), ...(isHalf ? { CUT: 2 } : {}) },   // boxes per sheet for THIS job; Cutting: 1 full sheet -> 2 halves
     priority: job.priority || 'medium',
     end_date: job.delivery_date || null,
     notes: `Job ${job.job_no}`,
@@ -402,17 +430,19 @@ const release = async (industryId, id, { routing_id } = {}, user) => {
     const uname = await _userName(client, user?.id);
     await client.query('UPDATE mfg_work_orders SET job_id=$1 WHERE id=$2 AND industry_id=$3', [String(id), woId, industryId]);
     // Board to be issued = sheets incl. wastage (stock is in sheets)
-    const bp = (await client.query('SELECT name FROM products WHERE id=$1 AND industry_id=$2', [job.board_product_id, industryId])).rows[0];
+    const bp = (await client.query('SELECT name, purchase_price_exc_tax FROM products WHERE id=$1 AND industry_id=$2', [job.board_product_id, industryId])).rows[0];
     await client.query(
       `INSERT INTO mfg_wo_materials (industry_id, wo_id, product_id, item_name, unit, planned_qty, unit_cost)
-       VALUES ($1,$2,$3,$4,'sheet',$5,0) ON CONFLICT (wo_id, product_id) DO NOTHING`,
-      [industryId, woId, job.board_product_id, bp?.name || 'Board', pl.sheets_gross]);
+       VALUES ($1,$2,$3,$4,'sheet',$5,$6) ON CONFLICT (wo_id, product_id) DO NOTHING`,
+      [industryId, woId, job.board_product_id, bp?.name || 'Board', pl.sheets_gross, n(bp?.purchase_price_exc_tax)]);   // cost per sheet → planned material cost shows from release
     await client.query(
       `UPDATE mfg_job_orders SET status='in_progress', wo_id=$1, wo_number=$2, routing_id=$3, updated_at=NOW() WHERE id=$4`,
       [String(woId), wo.wo_number || null, routingId, id]);
     await _event(client, industryId, id, 'RELEASED', `Released to production as ${wo.wo_number || `WO #${woId}`} — ${pl.sheets_gross} sheets planned`, uname);
     await client.query('COMMIT');
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+  // planned time + expected wastage per stage (never blocks the release)
+  try { await require('./mfgPlanService').buildPlan(industryId, woId); } catch (e) { console.error('Stage plan not built:', e.message); }
   logActivity({ module: 'Manufacturing', action: `Job ${job.job_no} released to production`, detail: wo.wo_number || '' });
   return fetchJobDetail(industryId, id);
 };

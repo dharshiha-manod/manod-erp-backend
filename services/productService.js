@@ -1154,8 +1154,8 @@ const openingStockQty = parseFloat(r.openingStock ?? r.opening_stock) || 0;
           `INSERT INTO products (
              name, sku, unit_id, brand_id, category_id,
              purchase_price_exc_tax, selling_price_exc_tax,
-             current_stock, status, default_supplier_id, industry_id
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Active',$9,$10)
+             current_stock, status, default_supplier_id, industry_id, custom_fields
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Active',$9,$10,$11)
            RETURNING id`,
           [
             r.name.trim(),
@@ -1168,6 +1168,7 @@ const openingStockQty = parseFloat(r.openingStock ?? r.opening_stock) || 0;
             0, // stock is applied via the Purchase transaction below, not written directly
             supplierId,
             industryId,
+            JSON.stringify(r.customFields || r.custom_fields || {}),
           ]
         );
         productId = insertRes.rows[0].id;

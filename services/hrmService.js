@@ -2054,9 +2054,9 @@ async function fetchDashboardStats(industryId) {
     ),
     pool.query(
       `SELECT COUNT(*) AS total FROM (
-         SELECT id FROM hrm_employees WHERE COALESCE(status,'active') = 'active' AND linked_user_id IS NULL AND industry_id = $1
+         SELECT id::text FROM hrm_employees WHERE COALESCE(status,'active') = 'active' AND linked_user_id IS NULL AND industry_id = $1
          UNION ALL
-         SELECT id FROM users WHERE last_active_industry_id = $1
+         SELECT id::text FROM users WHERE last_active_industry_id = $1
        ) t`,
       [industryId]
     ),

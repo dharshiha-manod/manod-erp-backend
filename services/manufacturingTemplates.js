@@ -89,7 +89,12 @@ const TEMPLATES = {
       { code: 'REDIE',    name: 'Re-punch needed',              kind: 'rework' },
     ],
     routings: [
-      { code: 'RT-PRT-COT-DIE-PST-PCK', name: 'Printed + Coated + Pasted Carton', is_default: true,  steps: ['PRT', 'COT', 'DIE', 'PST', 'PCK'] },
+      // Cutting first (full sheet → half sheets, or trim to size), then print etc.
+      { code: 'RT-CUT-PRT-COT-DIE-PST-PCK', name: 'Cut + Printed + Coated + Pasted Carton', is_default: true,  steps: ['CUT', 'PRT', 'COT', 'DIE', 'PST', 'PCK'] },
+      { code: 'RT-CUT-PRT-COT-DIE-PCK',     name: 'Cut + Printed + Coated Flat Carton',     is_default: false, steps: ['CUT', 'PRT', 'COT', 'DIE', 'PCK'] },
+      { code: 'RT-CUT-PRT-DIE-PST-PCK',     name: 'Cut + Printed + Pasted Carton (no coating)', is_default: false, steps: ['CUT', 'PRT', 'DIE', 'PST', 'PCK'] },
+      { code: 'RT-CUT-PRT-ONLY',            name: 'Cut + Sheet Printing Only (leaflet / label)', is_default: false, steps: ['CUT', 'PRT', 'PCK'] },
+      { code: 'RT-PRT-COT-DIE-PST-PCK', name: 'Printed + Coated + Pasted Carton', is_default: false, steps: ['PRT', 'COT', 'DIE', 'PST', 'PCK'] },
       { code: 'RT-PRT-DIE-PST-PCK',     name: 'Printed + Pasted Carton (no coating)', is_default: false, steps: ['PRT', 'DIE', 'PST', 'PCK'] },
       { code: 'RT-PRT-COT-DIE-PCK',     name: 'Printed + Coated Flat Carton', is_default: false, steps: ['PRT', 'COT', 'DIE', 'PCK'] },
       { code: 'RT-PRT-ONLY',            name: 'Sheet Printing Only (leaflet / label)', is_default: false, steps: ['PRT', 'PCK'] },

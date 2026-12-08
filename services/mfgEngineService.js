@@ -165,6 +165,9 @@ const fetchRoutingById = async (industryId, id) => {
 
 const _saveSteps = async (client, routingId, steps = [], industryId) => {
   if (!Array.isArray(steps) || steps.length === 0) throw new Error('A routing needs at least one operation');
+  const { ensurePlanSchema } = require('./printing/productionPlan');   // plan columns (make-ready / speed / wastage %)
+  await ensurePlanSchema();
+  const optNum = (v) => (v === undefined || v === null || v === '' ? null : num(v));
   await client.query('DELETE FROM mfg_routing_steps WHERE routing_id=$1 AND industry_id=$2', [routingId, industryId]);
   const seen = new Set();
   let seq = 0;
@@ -178,12 +181,20 @@ const _saveSteps = async (client, routingId, steps = [], industryId) => {
     seen.add(opId);
     await _assertMachine(client, s.machine_id, industryId);
     await _assertResource(client, s.resource_id, industryId);
+    const wPct = optNum(s.exp_wastage_pct);
+    if (wPct !== null && (wPct < 0 || wPct > 100)) throw new Error('Expected wastage % must be between 0 and 100');
+    const speed = optNum(s.speed_per_hr);
+    if (speed !== null && speed < 0) throw new Error('Speed cannot be negative');
+    const mr = optNum(s.make_ready_min);
+    if (mr !== null && mr < 0) throw new Error('Make-ready time cannot be negative');
     await client.query(
-      `INSERT INTO mfg_routing_steps (routing_id, industry_id, operation_id, seq_no, machine_id, resource_id, std_minutes, qc_required, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      `INSERT INTO mfg_routing_steps (routing_id, industry_id, operation_id, seq_no, machine_id, resource_id, std_minutes, qc_required, notes,
+                                      make_ready_min, speed_per_hr, exp_wastage_pct)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
       [routingId, industryId, opId, seq, s.machine_id || null, s.resource_id || null,
-       s.std_minutes === undefined || s.std_minutes === '' ? null : num(s.std_minutes),
-       s.qc_required === undefined ? null : !!s.qc_required, s.notes || null]);
+       optNum(s.std_minutes),
+       s.qc_required === undefined ? null : !!s.qc_required, s.notes || null,
+       mr, speed, wPct]);
   }
 };
 

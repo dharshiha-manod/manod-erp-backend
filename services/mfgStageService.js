@@ -617,8 +617,10 @@ const fetchWorkOrderDetail = async (industryId, woId) => {
      WHERE o.wo_id=$1 AND o.industry_id=$2 ORDER BY o.seq_no`, [woId, industryId])).rows;
   const sizes = ops.length ? (await pool.query('SELECT * FROM mfg_wo_op_sizes WHERE wo_operation_id = ANY($1::int[]) ORDER BY id', [ops.map(o => o.id)])).rows : [];
   const materials = (await pool.query(
-    `SELECT mm.*, (mm.issued_qty-mm.returned_qty) AS consumed_qty, (mm.issued_qty-mm.returned_qty)*mm.unit_cost AS consumed_cost
-     FROM mfg_wo_materials mm WHERE mm.wo_id=$1 AND mm.industry_id=$2 ORDER BY mm.id`, [woId, industryId])).rows;
+    `SELECT mm.*, (mm.issued_qty-mm.returned_qty) AS consumed_qty, (mm.issued_qty-mm.returned_qty)*mm.unit_cost AS consumed_cost,
+            p.custom_fields->>'pack_sheets' AS pack_sheets, p.custom_fields->>'pack_label' AS pack_label, p.custom_fields->>'pack_kg' AS pack_kg
+     FROM mfg_wo_materials mm LEFT JOIN products p ON p.id::text = mm.product_id::text
+     WHERE mm.wo_id=$1 AND mm.industry_id=$2 ORDER BY mm.id`, [woId, industryId])).rows;
   const qc = (await pool.query('SELECT * FROM mfg_wo_qc WHERE wo_id=$1 AND industry_id=$2 ORDER BY id DESC', [woId, industryId])).rows;
   const wipCount = (await pool.query('SELECT COUNT(*) FROM mfg_wip_ledger WHERE wo_id=$1 AND industry_id=$2', [woId, industryId])).rows[0].count;
   return {

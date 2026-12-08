@@ -238,4 +238,13 @@ router.post("/jobs/:id/designs", authenticateToken, (req, res) => {
   });
 });
 
+// ═════════════════════════════════════════════════════════════════
+// STAGE TIME + WASTAGE PLAN (Printing & Packaging)
+// ═════════════════════════════════════════════════════════════════
+const stagePlan = require("../services/mfgPlanService");
+router.get("/engine/op-plan-defaults",           authenticateToken, (req, res) => send(res, stagePlan.fetchDefaults(req.industryId)));
+router.put("/engine/op-plan-defaults",           authenticateToken, (req, res) => send(res, stagePlan.saveDefaults(req.industryId, req.body?.rows)));
+router.get("/engine/work-orders/:id/plan",       authenticateToken, (req, res) => send(res, stagePlan.fetchPlanView(req.industryId, req.params.id)));
+router.post("/engine/work-orders/:id/plan/rebuild", authenticateToken, (req, res) => send(res, stagePlan.buildPlan(req.industryId, req.params.id)));
+
 module.exports = router;
