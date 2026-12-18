@@ -43,7 +43,9 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // Activity Log safety net: logs any successful create/update/delete that a
 // module did not log by itself (must come before all routes).
 app.use('/api', require('./middleware/autoActivityLog'));
-
+// Customer artwork is private: never served from the public static folder.
+// Open it through GET /api/manufacturing/jobs/designs/:id/link (login + permission → 10-minute signed link).
+app.use('/uploads/job-designs', (req, res) => res.status(403).json({ message: 'Artwork files are private. Open them from the Job Order.' }));
 // Serve uploaded files (Essentials → Documents attachments live here)
 app.use('/uploads', express.static('uploads'));
 
@@ -84,6 +86,7 @@ const accountingRoutes = require('./routes/accounting'); // ← ACCOUNTING MODUL
 const industryRoutes = require('./routes/industries'); // ← INDUSTRY WORKSPACE MODULE (NEW)
 const requireIndustry = require('./middleware/industry'); // ← INDUSTRY ISOLATION (NEW)
 const carbonRoutes = require('./routes/carbon'); // ← CARBON FOOTPRINT MODULE (NEW)
+const jewelleryRoutes = require('./routes/jewellery'); // ← JEWELLERY MODULE (NEW)
 const carbonIotRoutes = require('./routes/carbonIot'); // ← CARBON FOOTPRINT IoT INGEST (public, device-token auth)
 require('./services/industryService').ensureIndustrySchema(); // boot-time self-migration
 // carbonService's schema self-migrates lazily on first request — not exported as ensureCarbonSchema, no boot-time call needed.
@@ -97,9 +100,11 @@ app.use('/api/industries',              industryRoutes);      // ← INDUSTRY WO
 app.use('/api/products',                requireIndustry, productRoutes);       // ← PRODUCT MODULE (now industry-scoped)
 app.use('/api/stock-transfers',         requireIndustry, stockTransferRoutes); // ← STOCK TRANSFER MODULE (now industry-scoped)
 app.use('/api/stock-adjustments',       requireIndustry, stockAdjustmentRoutes); // ← STOCK ADJUSTMENT (now industry-scoped)
+app.use('/api/manufacturing/jobs/design-file', require('./routes/jobDesignFile')); // ← signed artwork link (public, NO login header) — must stay ABOVE the line below
 app.use('/api/manufacturing',           requireIndustry, manufacturingRoutes);
 app.use('/api/carbon/iot',              carbonIotRoutes); // ← must come BEFORE /api/carbon (no requireIndustry)
 app.use('/api/carbon',                  requireIndustry, carbonRoutes); // ← CARBON FOOTPRINT MODULE (NEW)
+app.use('/api/jewellery',               requireIndustry, jewelleryRoutes); // ← JEWELLERY MODULE (NEW, jewellery workspace only)
 app.use('/api/expenses',                requireIndustry, expenseRoutes); // ← EXPENSES MODULE (now industry-scoped)
 app.use('/api/purchases',               requireIndustry, purchaseRoutes);
 app.use('/api/purchase-returns',        requireIndustry, purchaseReturnRoutes);

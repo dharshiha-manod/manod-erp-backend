@@ -130,6 +130,15 @@ const isId = (s) =>
 const titleCase = (s) =>
   String(s).replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 
+// "Karigars" -> "Karigar", "Categories" -> "Category"
+const noun = (s) => {
+  const t = titleCase(s);
+  if (/ies$/i.test(t)) return t.slice(0, -3) + 'y';
+  if (/sses$/i.test(t)) return t.slice(0, -2);
+  if (/s$/i.test(t) && !/ss$/i.test(t)) return t.slice(0, -1);
+  return t;
+};
+
 // Looks for a human name (name / title / reference no ...) in the JSON response
 const findLabel = (obj, depth = 0) => {
   if (!obj || typeof obj !== 'object' || depth > 2) return null;
@@ -190,11 +199,11 @@ const autoActivityLog = async (req, res, next) => {
       if (req.method === 'POST' && READ_LIKE.has(last)) return;
 
       let verb = req.method === 'DELETE' ? 'Deleted'
-               : req.method === 'POST'   ? 'Created'
+               : req.method === 'POST'   ? 'Added'
                : 'Updated';
       if (words.length >= 2 && ACTION_VERBS[last]) verb = ACTION_VERBS[last];
 
-      const sub = words.length >= 2 && !ACTION_VERBS[last] ? titleCase(words[1]) : '';
+      const sub = words.length >= 2 && !ACTION_VERBS[last] ? noun(words[1]) : (words.length === 1 ? noun(words[0]) : '');
       const label = nameBeforeDelete || findLabel(captured) || (idSeg ? `#${idSeg}` : '');
       const action = [verb, sub, label].filter(Boolean).join(' ');
 
@@ -202,7 +211,7 @@ const autoActivityLog = async (req, res, next) => {
         userId: req.user.id,
         module: titleCase(segs[0]),
         action,
-        detail: `${req.method} ${path}`,
+              detail: null,
         req,
         industryId: store.industryId ?? req.industryId ?? req.user.industry_id ?? null,
       });

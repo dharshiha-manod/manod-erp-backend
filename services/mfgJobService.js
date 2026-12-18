@@ -22,11 +22,23 @@ const { sheetsToBundles } = require('./printing/bundleUtils');   // Printing onl
 const n = (v, d = 0) => (v === undefined || v === null || v === '' ? d : parseFloat(v));
 const r2 = (v) => Math.round(v * 100) / 100;
 
+// Extra materials (plates, ink, varnish, film…) → [{product_id, qty, unit}]. Board is excluded (handled separately).
+const cleanExtras = (list, boardId) => {
+  const seen = new Set(), out = [];
+  for (const x of Array.isArray(list) ? list : []) {
+    const pid = String(x?.product_id || '').trim(), q = n(x?.qty);
+    if (!pid || !(q > 0) || pid === String(boardId || '') || seen.has(pid)) continue;
+    seen.add(pid);
+    out.push({ product_id: pid, qty: q, unit: String(x?.unit || 'Nos').slice(0, 20) });
+  }
+  return out;
+};
+
 // ── schema (self-healing) ─────────────────────────────────────────
-let schemaReady = false;
-const ensureJobSchema = async () => {
-  if (schemaReady) return;
-  await pool.query(`
+let schemaPromise = null;
+const ensureJobSchema = () => {
+  if (schemaPromise) return schemaPromise;
+  schemaPromise = pool.query(`
     CREATE TABLE IF NOT EXISTS mfg_job_orders (
       id               SERIAL PRIMARY KEY,
       industry_id      INTEGER NOT NULL,
@@ -87,9 +99,15 @@ const ensureJobSchema = async () => {
     CREATE INDEX IF NOT EXISTS idx_mfg_designs_job ON mfg_job_designs(job_id);
     CREATE INDEX IF NOT EXISTS idx_mfg_events_job  ON mfg_job_events(job_id);
     ALTER TABLE mfg_work_orders ADD COLUMN IF NOT EXISTS job_id TEXT;
-    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS sheet_type VARCHAR(10) NOT NULL DEFAULT 'full';   -- full | half (full sheet cut into 2 at the Cutting stage)
-  `);
-  schemaReady = true;
+        ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS sheet_type VARCHAR(10) NOT NULL DEFAULT 'full';   -- full | half (full sheet cut into 2 at the Cutting stage)
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS estimate_id       TEXT;            -- estimate this job was created from
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS est_cost_per_box  NUMERIC(14,4);   -- estimated cost per carton (for estimate vs actual)
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS est_total_cost    NUMERIC(14,2);
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS extra_materials   JSONB NOT NULL DEFAULT '[]'::jsonb;   -- plates / ink / film: [{product_id, qty, unit}]
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS est_lines         JSONB NOT NULL DEFAULT '[]'::jsonb;   -- process cost lines copied from the estimate
+    ALTER TABLE mfg_job_orders  ADD COLUMN IF NOT EXISTS est_overhead_pct  NUMERIC(6,2) NOT NULL DEFAULT 0;
+  `).catch((e) => { schemaPromise = null; throw e; });
+  return schemaPromise;
 };
 
 // ── helpers ───────────────────────────────────────────────────────
@@ -104,6 +122,7 @@ const _event = (client, industryId, jobId, event, detail, userName) =>
     [industryId, jobId, event, detail || null, userName || null]);
 
 const _nextJobNo = async (client, industryId) => {
+  await client.query('SELECT pg_advisory_xact_lock($1, 7002)', [industryId]);   // two users creating together can never get the same job no
   const r = await client.query(
     `SELECT COALESCE(MAX(NULLIF(regexp_replace(job_no,'\\D','','g'),'')::int),0)+1 AS nx
        FROM mfg_job_orders WHERE industry_id=$1`, [industryId]);
@@ -220,12 +239,26 @@ const fetchJobDetail = async (industryId, id) => {
     kg: pl.kg,
   } : null;
 
-  return { ...job, designs: designs.rows, events: events.rows, plan: pl, approval_summary };
+    // estimate vs actual (actual exists only after finished goods are posted)
+  let cost_variance = null;
+  if (job.est_total_cost != null) {
+    const w = job.wo_id ? (await pool.query('SELECT actual_cost, fg_posted_qty FROM mfg_work_orders WHERE id::text=$1 AND industry_id=$2', [job.wo_id, industryId])).rows[0] : null;
+    const done = !!(w && w.actual_cost != null && n(w.fg_posted_qty) > 0);
+    cost_variance = {
+      est_total: n(job.est_total_cost), est_per_box: n(job.est_cost_per_box),
+      actual_total: done ? n(w.actual_cost) : null,
+      actual_per_box: done ? r2(n(w.actual_cost) / n(w.fg_posted_qty)) : null,
+      diff_total: done ? r2(n(w.actual_cost) - n(job.est_total_cost)) : null,
+    };
+  }
+
+  return { ...job, designs: designs.rows, events: events.rows, plan: pl, approval_summary, cost_variance };
 };
 
 // ── create / update ───────────────────────────────────────────────
 const _validate = (d) => {
   if (!String(d.job_name || '').trim()) throw new Error('Job name is required');
+  if (!String(d.customer_name || '').trim()) throw new Error('Customer is required');
   if (!(n(d.qty_boxes) > 0)) throw new Error('Quantity must be greater than 0');
   if (!(n(d.ups, 1) >= 1)) throw new Error('Ups (boxes per sheet) must be at least 1');
   const w = n(d.wastage_pct);
@@ -250,6 +283,8 @@ const createJob = async (industryId, d, user) => {
        n(d.qty_boxes), Math.floor(n(d.ups, 1)), n(d.wastage_pct, 5), d.routing_id || null,
        d.delivery_date || null, d.priority || 'medium', d.notes || null, user?.id || null, d.sheet_type === 'half' ? 'half' : 'full']);
     await _event(client, industryId, r.rows[0].id, 'CREATED', `${jobNo} created`, uname);
+    await client.query('UPDATE mfg_job_orders SET extra_materials=$1::jsonb WHERE id=$2',
+      [JSON.stringify(cleanExtras(d.extra_materials, d.board_product_id)), r.rows[0].id]);
     await client.query('COMMIT');
     logActivity({ module: 'Manufacturing', action: `Created Job Order ${jobNo}`, detail: `${r.rows[0].job_name} × ${r.rows[0].qty_boxes}` });
     return fetchJobDetail(industryId, r.rows[0].id);
@@ -281,7 +316,10 @@ const updateJob = async (industryId, id, d, user) => {
        d.finishing || null, d.product_id || null, d.board_product_id || null, n(d.qty_boxes), Math.floor(n(d.ups, 1)),
        n(d.wastage_pct, 5), d.routing_id || null, d.delivery_date || null, d.priority || 'medium', d.notes || null,
        d.sheet_type === 'half' ? 'half' : 'full', id, industryId]);
-    await _event(client, industryId, id, 'EDITED', 'Job details updated', uname);
+      await _event(client, industryId, id, 'EDITED', 'Job details updated', uname);
+    if (Array.isArray(d.extra_materials)) await client.query(
+      'UPDATE mfg_job_orders SET extra_materials=$1::jsonb WHERE id=$2 AND industry_id=$3',
+      [JSON.stringify(cleanExtras(d.extra_materials, d.board_product_id)), id, industryId]);
     await client.query('COMMIT');
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
   return fetchJobDetail(industryId, id);
@@ -435,6 +473,15 @@ const release = async (industryId, id, { routing_id } = {}, user) => {
       `INSERT INTO mfg_wo_materials (industry_id, wo_id, product_id, item_name, unit, planned_qty, unit_cost)
        VALUES ($1,$2,$3,$4,'sheet',$5,$6) ON CONFLICT (wo_id, product_id) DO NOTHING`,
       [industryId, woId, job.board_product_id, bp?.name || 'Board', pl.sheets_gross, n(bp?.purchase_price_exc_tax)]);   // cost per sheet → planned material cost shows from release
+    // Extra materials (plates, ink, film…) → same WO material list, so they are issued and costed too
+    for (const x of cleanExtras(job.extra_materials, job.board_product_id)) {
+      const xp = (await client.query('SELECT name, purchase_price_exc_tax FROM products WHERE id::text=$1 AND industry_id=$2', [x.product_id, industryId])).rows[0];
+      if (!xp) continue;
+      await client.query(
+        `INSERT INTO mfg_wo_materials (industry_id, wo_id, product_id, item_name, unit, planned_qty, unit_cost)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (wo_id, product_id) DO NOTHING`,
+        [industryId, woId, x.product_id, xp.name, x.unit, x.qty, n(xp.purchase_price_exc_tax)]);
+    }
     await client.query(
       `UPDATE mfg_job_orders SET status='in_progress', wo_id=$1, wo_number=$2, routing_id=$3, updated_at=NOW() WHERE id=$4`,
       [String(woId), wo.wo_number || null, routingId, id]);
@@ -447,7 +494,57 @@ const release = async (industryId, id, { routing_id } = {}, user) => {
   return fetchJobDetail(industryId, id);
 };
 
+// ── artwork file access (signed, short-lived link) ────────────────
+// Files in /uploads/job-designs are NOT served publicly any more. A logged-in user with
+// permission asks for a link; the link works for 10 minutes and only for that design.
+const crypto = require('crypto');
+const path = require('path');
+const DESIGN_DIR = path.join(__dirname, '..', 'uploads', 'job-designs');
+const LINK_TTL_MS = 10 * 60 * 1000;
+const _sig = (designId, exp) =>
+  crypto.createHmac('sha256', process.env.JWT_SECRET || 'dev-secret').update(`job-design:${designId}:${exp}`).digest('hex');
+
+const designLink = async (industryId, designId) => {
+  await ensureJobSchema();
+  const d = (await pool.query('SELECT id, file_url FROM mfg_job_designs WHERE id=$1 AND industry_id=$2', [designId, industryId])).rows[0];
+  if (!d || !d.file_url) throw new Error('Artwork file not found');
+  const exp = Date.now() + LINK_TTL_MS;
+  return { url: `/api/manufacturing/jobs/design-file/${d.id}?exp=${exp}&sig=${_sig(d.id, exp)}`, expires_at: new Date(exp).toISOString() };
+};
+
+const resolveDesignFile = async (designId, exp, sig) => {
+  const e = Number(exp);
+  const good = Buffer.from(_sig(designId, e));
+  const given = Buffer.from(String(sig || ''));
+  if (!(e > Date.now()) || good.length !== given.length || !crypto.timingSafeEqual(good, given)) throw new Error('This link has expired. Open the file again from the job.');
+  const d = (await pool.query('SELECT file_name, file_url FROM mfg_job_designs WHERE id=$1', [designId])).rows[0];
+  if (!d || !d.file_url) throw new Error('Artwork file not found');
+  return { file: path.join(DESIGN_DIR, path.basename(d.file_url)), name: d.file_name || path.basename(d.file_url) };   // basename: no path tricks
+};
+// Process charges (printing, die, pasting, ink...) + overhead for a finished job, using the rates frozen on the estimate.
+// per 1000 boxes / per box use the boxes ACTUALLY produced; per sheet / lump use the planned quantity.
+// Ink and coating lines are skipped when the job issues ink/varnish from stock (extra materials), so they are never counted twice.
+const processCharges = async (client, industryId, woId, fgQty, baseCost) => {
+  const j = (await client.query(
+    'SELECT est_lines, est_overhead_pct, extra_materials FROM mfg_job_orders WHERE industry_id=$1 AND wo_id=$2 LIMIT 1',
+    [industryId, String(woId)])).rows[0];
+  if (!j) return { process: 0, overhead: 0 };
+  const lines = Array.isArray(j.est_lines) ? j.est_lines : [];
+  const hasExtras = Array.isArray(j.extra_materials) && j.extra_materials.length > 0;
+  let process = 0;
+  for (const l of lines) {
+    if (hasExtras && ['ink', 'coating'].includes(l.category)) continue;
+    const q = l.basis === 'per_1000_boxes' ? n(fgQty) / 1000 : l.basis === 'per_box' ? n(fgQty) : n(l.qty);
+    process += q * n(l.rate);
+  }
+  process = r2(process);
+  const overhead = r2((n(baseCost) + process) * n(j.est_overhead_pct) / 100);
+  return { process, overhead };
+};
+
 module.exports = {
+  processCharges,
+  designLink, resolveDesignFile,
   ensureJobSchema, calcSheets, plan,
   fetchJobs, fetchJobDetail, createJob, updateJob, cancelJob,
   addDesign, sendForApproval, decideDesign, release,

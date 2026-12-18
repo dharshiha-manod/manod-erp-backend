@@ -12,7 +12,12 @@
  *
  * This migration, for EACH of the two columns:
  *   1. Finds any UNIQUE constraint whose ONLY column is that column
- *      (found dynamically via information_schema — doesn't assume
+ *      (found dynamically via information_schema — doesn't     const first = ops[0];
+    await client.query('UPDATE mfg_wo_operations SET input_qty=planned_qty, updated_at=NOW() WHERE id=$1', [first.id]);
+    for (const s of await _sizeRows(client, first.id)) {
+      await client.query('UPDATE mfg_wo_op_sizes SET input_qty=planned_qty WHERE id=$1', [s.id]);
+    }
+    await _ledger(client, { industryId, woId, toOp: first.id, type: 'RM_START', qty: n(first.planned_qty), key: `wo:${woId}:rm_start`, note: 'Raw material issued', user });
  *      a specific constraint name, since it may vary by environment)
  *   2. Drops it
  *   3. Adds a composite UNIQUE (industry_id, <column>) instead

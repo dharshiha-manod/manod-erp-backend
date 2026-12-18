@@ -166,7 +166,8 @@ const fetchRoutingById = async (industryId, id) => {
 const _saveSteps = async (client, routingId, steps = [], industryId) => {
   if (!Array.isArray(steps) || steps.length === 0) throw new Error('A routing needs at least one operation');
   const { ensurePlanSchema } = require('./printing/productionPlan');   // plan columns (make-ready / speed / wastage %)
-  await ensurePlanSchema();
+  const _ind = await client.query('SELECT industry_type FROM industries WHERE id=$1', [industryId]);
+  if (_ind.rows[0]?.industry_type === 'printing_packaging') await ensurePlanSchema();   // printing-ku mattum
   const optNum = (v) => (v === undefined || v === null || v === '' ? null : num(v));
   await client.query('DELETE FROM mfg_routing_steps WHERE routing_id=$1 AND industry_id=$2', [routingId, industryId]);
   const seen = new Set();
@@ -316,7 +317,7 @@ const applyTemplate = async (industryId, templateCode) => {
   }
 
   const client = await pool.connect();
-  const result = { template: t.code, operations_added: 0, operations_skipped: 0, reasons_added: 0, routings_added: 0, routings_skipped: 0 };
+  const result = { template: t.code, operations_added: 0, operations_skipped: 0, reasons_added: 0, routings_added: 0, routings_skipped: 0, default_routing: null };
   try {
     await client.query('BEGIN');
 
@@ -359,6 +360,21 @@ const applyTemplate = async (industryId, templateCode) => {
       result.routings_added++;
     }
 
+    // Printing & Packaging only: the client's flow starts with Cutting, so the
+    // template's default (Cutting-first) routing must be THE default, even when an
+    // older template version had already made a Printing-first routing the default.
+    if (t.code === 'printing_packaging') {
+      const def = t.routings.find(r => r.is_default);
+      if (def) {
+        await client.query(
+          `UPDATE mfg_routings SET is_default=false
+           WHERE industry_id=$1 AND product_id IS NULL AND is_default AND code<>$2`, [industryId, def.code]);
+        const set = await client.query(
+          `UPDATE mfg_routings SET is_default=true WHERE industry_id=$1 AND code=$2 RETURNING code`, [industryId, def.code]);
+        if (set.rows[0]) result.default_routing = set.rows[0].code;
+      }
+    }
+
     await client.query(
       `INSERT INTO mfg_settings (industry_id, rm_issue_mode, track_sizes, template_code)
        VALUES ($1,$2,$3,$4)
@@ -375,6 +391,8 @@ const applyTemplate = async (industryId, templateCode) => {
     throw e;
   } finally { client.release(); }
 };
+
+ 
 
 module.exports = {
   fetchSettings,

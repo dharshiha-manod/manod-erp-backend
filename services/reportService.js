@@ -104,7 +104,7 @@ const getActivityLogReport = async (industryId, filters = {}, opts = {}) => {
     `SELECT
        COUNT(*) AS total_events,
        COUNT(*) FILTER (WHERE al.created_at::date = CURRENT_DATE) AS today_count,
-       COUNT(DISTINCT al.user_name) AS users_active,
+       COUNT(DISTINCT COALESCE(al.user_name, 'Not recorded')) AS users_active,
        COUNT(DISTINCT al.module) AS module_count
      FROM activity_logs al
      LEFT JOIN users u ON u.id = al.user_id
@@ -112,7 +112,29 @@ const getActivityLogReport = async (industryId, filters = {}, opts = {}) => {
     params
   );
 
-  return { rows, total, summary: summaryRes.rows[0] };
+  const groupBy = async (column) => (await pool.query(
+    `SELECT ${column} AS name, COUNT(*)::int AS count FROM activity_logs al
+     LEFT JOIN users u ON u.id = al.user_id
+     WHERE ${whereClause} AND ${column} IS NOT NULL
+     GROUP BY 1 ORDER BY 2 DESC`,
+    params
+  )).rows;
+  const [users_list, modules_list, todayRes] = await Promise.all([
+      pool.query(
+      `SELECT COALESCE(al.user_name, 'Not recorded') AS name, COUNT(*)::int AS count, MAX(u.industry_id) AS user_industry
+       FROM activity_logs al LEFT JOIN users u ON u.id = al.user_id
+       WHERE ${whereClause}
+       GROUP BY 1 ORDER BY 2 DESC`,
+      params
+    ).then((r) => r.rows.map(({ user_industry, ...x }) => ({
+      ...x,
+      type: user_industry && (allIndustries || Number(user_industry) === Number(industryId)) ? 'Industry user' : 'Visiting',
+    }))),
+    groupBy('al.module'),
+    pool.query('SELECT CURRENT_DATE::text AS today'),
+  ]);
+
+  return { rows, total, summary: { ...summaryRes.rows[0], users_list, modules_list, today: todayRes.rows[0].today } };
 };
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -223,50 +223,88 @@ const updateUser = async (req, res) => {
   }
 };
 
-// ── DELETE USER (soft delete — preserves message/sales/log history) ──
+// ── DELETE USER (hard delete; if linked records exist → deactivate, ?force=true → unlink & delete) ──
 const deleteUser = async (req, res) => {
+  const { id } = req.params;
+  const industryId = req.industryId;
+  const force = req.query.force === 'true';
+
+  if (String(req.user.id) === String(id)) {
+    return res.status(400).json({ success: false, error: 'Cannot delete your own account' });
+  }
+
+  const client = await pool.connect();
   try {
-    const { id } = req.params;
-    const industryId = req.industryId;
+    await client.query('BEGIN');
 
-    if (req.user.id === id) {
-      return res.status(400).json({ success: false, error: 'Cannot delete your own account' });
+    const exists = await client.query(
+      'SELECT id, role FROM users WHERE id = $1 AND industry_id = $2', [id, industryId]
+    );
+    if (exists.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'User not found' });
+    }
+    if (String(exists.rows[0].role || '').toLowerCase() === 'super admin' && !req.isSuperAdmin) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, error: 'Only a Super Admin can delete a Super Admin' });
     }
 
-    try {
-      const result = await pool.query(
-        'DELETE FROM users WHERE id = $1 AND industry_id = $2 RETURNING id, email, full_name',
-        [id, industryId]
-      );
-      if (result.rows.length === 0) {
-        return res.status(404).json({ success: false, error: 'User not found' });
+    if (force) {
+      const fks = await client.query(`
+        SELECT c.conrelid::regclass::text AS tbl, a.attname AS col, a.attnotnull AS notnull
+        FROM pg_constraint c
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+        WHERE c.contype = 'f' AND c.confrelid = 'users'::regclass
+      `);
+      for (const fk of fks.rows) {
+        if (fk.notnull) {
+          const cnt = await client.query(
+            `SELECT count(*)::int AS n FROM ${fk.tbl} WHERE "${fk.col}" = $1`, [id]
+          );
+          if (cnt.rows[0].n > 0) {
+            throw Object.assign(new Error(`${fk.tbl}.${fk.col} has ${cnt.rows[0].n} rows`), { code: 'NOTNULL_FK' });
+          }
+        } else {
+          await client.query(`UPDATE ${fk.tbl} SET "${fk.col}" = NULL WHERE "${fk.col}" = $1`, [id]);
+        }
       }
-      console.log('✅ User deleted:', result.rows[0].email);
-      logActivity({ userId: req.user?.id || null, module: 'Users', action: `Deleted User ${result.rows[0].email}`, req });
-      return res.status(200).json({ success: true, message: 'User deleted successfully', user: result.rows[0] });
-    } catch (fkErr) {
-      if (fkErr.code !== '23503') throw fkErr;
-
-      const result = await pool.query(
-        `UPDATE users SET status = 'inactive' WHERE id = $1 AND industry_id = $2
-         RETURNING id, email, full_name, status`,
-        [id, industryId]
-      );
-      if (result.rows.length === 0) {
-        return res.status(404).json({ success: false, error: 'User not found' });
-      }
-      console.log('⚠️ User has related records — deactivated instead:', result.rows[0].email);
-      logActivity({ userId: req.user?.id || null, module: 'Users', action: `Deactivated User ${result.rows[0].email} (has related records)`, req });
-      return res.status(200).json({
-        success: true,
-        softDeleted: true,
-        message: 'This user has existing messages/records, so they were deactivated instead of deleted (their history is preserved).',
-        user: result.rows[0],
-      });
     }
+
+    const del = await client.query(
+      'DELETE FROM users WHERE id = $1 AND industry_id = $2 RETURNING id, email, full_name',
+      [id, industryId]
+    );
+    await client.query('COMMIT');
+
+    console.log('✅ User deleted:', del.rows[0].email);
+    logActivity({ userId: req.user?.id || null, module: 'Users', action: `Deleted User ${del.rows[0].email}${force ? ' (force)' : ''}`, req });
+    return res.status(200).json({ success: true, message: 'User deleted successfully', user: del.rows[0] });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+
+    // Linked records block the delete → deactivate instead (old behaviour)
+    if (err.code === '23503' || err.code === 'NOTNULL_FK') {
+      try {
+        const r = await pool.query(
+          `UPDATE users SET status = 'inactive' WHERE id = $1 AND industry_id = $2
+           RETURNING id, email, full_name, status`,
+          [id, industryId]
+        );
+        console.log('⚠️ Deactivated instead of delete:', r.rows[0]?.email, err.detail || err.message);
+        return res.status(200).json({
+          success: true,
+          softDeleted: true,
+          message: 'This user has linked records (sales/messages etc.), so the account was deactivated and cannot login. Their history is preserved.',
+          user: r.rows[0],
+        });
+      } catch (e2) {
+        console.error('❌ Deactivate fallback failed:', e2.message);
+      }
+    }
     console.error('❌ Delete User Error:', err.message);
-    res.status(500).json({ success: false, error: 'Failed to delete user' });
+    return res.status(500).json({ success: false, error: 'Failed to delete user' });
+  } finally {
+    client.release();
   }
 };
 

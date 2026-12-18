@@ -16,6 +16,7 @@
  * ─────────────────────────────────────────────────────────────────
  */
 const pool = require('../config/database');
+const { addWorkMinutes, ensurePlanSchema: ensureStepColumns } = require('./printing/productionPlan');   // shift calendar + routing-step plan columns
 
 const n = (v, d = 0) => (v === undefined || v === null || v === '' || Number.isNaN(parseFloat(v)) ? d : parseFloat(v));
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -104,20 +105,26 @@ const saveDefaults = async (industryId, rows) => {
 
 // ── build the plan for one Work Order (idempotent: rebuilds) ─────
 // Pure maths (exported for tests): stages run one after another.
+// Routing-step value wins when it is set; otherwise the workspace "Stage settings" default is used.
+const _isSet = (v) => v !== undefined && v !== null && v !== '';
 const computeStages = (ops, defaults, startAt) => {
-  let cursor = new Date(startAt).getTime();
+  let cursor = new Date(startAt);
   return ops.map((o) => {
     const d = defaults[o.op_code] || FACTORY[o.op_code] || FALLBACK;
+    const setup = _isSet(o.r_setup) ? n(o.r_setup) : n(d.setup_min);
+    const speed = n(o.r_speed) > 0 ? n(o.r_speed) : n(d.speed_per_hour);          // speed 0 = "not set"
+    const pct = _isSet(o.r_wastage) ? n(o.r_wastage) : n(d.expected_wastage_pct);
     const qty = n(o.planned_qty);
-    const wastageQty = r2(qty * n(d.expected_wastage_pct) / 100);
-    const run = n(d.speed_per_hour) > 0 ? ((qty + wastageQty) / n(d.speed_per_hour)) * 60 : 0;
-    const minutes = r2(n(d.setup_min) + run);
-    const start = new Date(cursor), end = new Date(cursor + minutes * 60000);
-    cursor = end.getTime();
+    const wastageQty = r2(qty * pct / 100);
+    const run = speed > 0 ? ((qty + wastageQty) / speed) * 60 : 0;
+    const minutes = r2(setup + run);                                              // working minutes
+    const start = addWorkMinutes(cursor, 0);                                      // snaps to next shift start (skips nights / Sunday)
+    const end = addWorkMinutes(start, minutes);
+    cursor = end;
     return {
       wo_operation_id: String(o.id), seq_no: o.seq_no, op_code: o.op_code, op_name: o.op_name,
-      plan_qty: r2(qty), setup_min: n(d.setup_min), speed_per_hour: n(d.speed_per_hour),
-      expected_wastage_pct: n(d.expected_wastage_pct), expected_wastage_qty: wastageQty,
+      plan_qty: r2(qty), setup_min: setup, speed_per_hour: speed,
+      expected_wastage_pct: pct, expected_wastage_qty: wastageQty,
       planned_minutes: minutes, planned_start: start, planned_end: end,
     };
   });
@@ -125,9 +132,15 @@ const computeStages = (ops, defaults, startAt) => {
 
 const buildPlan = async (industryId, woId, { startAt } = {}) => {
   await ensureSchema();
+  await ensureStepColumns();   // make_ready_min / speed_per_hr / exp_wastage_pct columns on routing steps
   const ops = (await pool.query(
-    `SELECT id, seq_no, op_code, op_name, planned_qty FROM mfg_wo_operations
-      WHERE industry_id=$1 AND wo_id::text=$2 ORDER BY seq_no`, [industryId, String(woId)])).rows;
+    `SELECT o.id, o.seq_no, o.op_code, o.op_name, o.planned_qty,
+            s.make_ready_min AS r_setup, s.speed_per_hr AS r_speed, s.exp_wastage_pct AS r_wastage
+       FROM mfg_wo_operations o
+       JOIN mfg_work_orders w ON w.id = o.wo_id
+       LEFT JOIN mfg_routing_steps s
+              ON s.routing_id = w.routing_id AND s.operation_id = o.operation_id AND s.industry_id = o.industry_id
+      WHERE o.industry_id=$1 AND o.wo_id::text=$2 ORDER BY o.seq_no`, [industryId, String(woId)])).rows;
   if (!ops.length) throw new Error('This Work Order has no stages to plan.');
   const defs = Object.fromEntries((await fetchDefaults(industryId)).map(d => [d.op_code, d]));
   const stages = computeStages(ops, defs, startAt || new Date());

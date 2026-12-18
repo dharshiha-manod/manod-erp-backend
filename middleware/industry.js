@@ -26,12 +26,15 @@ const requireIndustry = async (req, res, next) => {
     //    The JWT may be stale (role/industry changed after the token was
     //    issued), so we never trust payload.role or payload.industry_id
     //    alone for an authorization decision — only as a fast hint.
-    const u = await pool.query(
-      `SELECT role, industry_id, last_active_industry_id FROM users WHERE id = $1`,
+      const u = await pool.query(
+      `SELECT role, industry_id, last_active_industry_id, status FROM users WHERE id = $1`,
       [payload.id]
     );
     if (u.rows.length === 0) {
       return res.status(401).json({ success: false, error: 'User not found', code: 'INVALID_USER' });
+    }
+    if (String(u.rows[0].status || 'active').toLowerCase() === 'inactive') {
+      return res.status(401).json({ success: false, error: 'Account inactive', code: 'INACTIVE_USER' });
     }
 
     const roleName = (u.rows[0].role || '').toLowerCase();
@@ -80,8 +83,8 @@ const requireIndustry = async (req, res, next) => {
     req.userRoleName = u.rows[0].role;
     // Keep the industry available to everything this request calls (logging etc.)
     const ctx = getContext();
-    if (ctx) { ctx.industryId = req.industryId; return next(); }
-    runWithContext({ industryId: req.industryId }, () => next());
+    if (ctx) { ctx.industryId = req.industryId; ctx.userId = payload.id; return next(); }
+    runWithContext({ industryId: req.industryId, userId: payload.id }, () => next());
   } catch (err) {
     console.error('requireIndustry error:', err.message);
     res.status(500).json({ success: false, message: 'Failed to resolve active industry' });

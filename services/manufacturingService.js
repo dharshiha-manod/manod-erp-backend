@@ -641,6 +641,12 @@ const createWorkOrder = async (industryId, data) => {
        assigned_team || null, progress || 0, notes || null]
     );
     const wo = r.rows[0];
+    if (data.part_no !== undefined || data.drawing_rev !== undefined || data.lot_no !== undefined) {
+      await client.query(
+        'UPDATE mfg_work_orders SET part_no=$1, drawing_rev=$2, lot_no=$3 WHERE id=$4',
+        [data.part_no || null, data.drawing_rev || null, data.lot_no || null, wo.id]
+      );
+    }
 
    await _saveLinks(client, 'mfg_wo_resources', 'wo_id', wo.id, 'resource_id', resource_ids);
     await _saveLinks(client, 'mfg_wo_machines', 'wo_id', wo.id, 'machine_id', machine_ids);
@@ -700,6 +706,12 @@ const updateWorkOrder = async (industryId, id, data) => {
     );
     if (!r.rows[0]) throw new Error('Work order not found');
 
+    if (data.part_no !== undefined || data.drawing_rev !== undefined || data.lot_no !== undefined) {
+      await client.query(
+        'UPDATE mfg_work_orders SET part_no=$1, drawing_rev=$2, lot_no=$3 WHERE id=$4 AND industry_id=$5',
+        [data.part_no || null, data.drawing_rev || null, data.lot_no || null, id, industryId]
+      );
+    }
     await _saveLinks(client, 'mfg_wo_resources', 'wo_id', id, 'resource_id', resource_ids);
     await _saveLinks(client, 'mfg_wo_machines', 'wo_id', id, 'machine_id', machine_ids);
 

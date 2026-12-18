@@ -126,6 +126,38 @@ const TEMPLATES = {
       { code: 'RT-GARMENT', name: 'Standard Garment', is_default: true, steps: ['CUT', 'STI', 'FIN', 'PAK'] },
     ],
   },
+
+  // ═════════════ ENGINEERING COMPONENTS (simple machined-parts flow) ═════════════
+  engineering_components: {
+    code: 'engineering_components',
+    name: 'Engineering Components (Simple)',
+    description: 'Material Cutting → Machining → Surface Finishing (optional) → Inspection → Packing',
+    allowed_industry_types: ['engineering_components_manufacturing'],
+    settings: { track_sizes: false, rm_issue_mode: 'at_start' },
+    operations: [
+      { code: 'CUT', name: 'Material Cutting', description: 'Bar / rod / sheet cut to blank size',
+        qc_required: false, rework_allowed: false, scrap_allowed: true,  output_type: 'wip',   input_uom: 'pcs', output_uom: 'pcs', uom_factor: 1 },
+      { code: 'MAC', name: 'Machining', description: 'CNC / turning / milling / drilling - pick the machine when you log work',
+        qc_required: true,  rework_allowed: true,  scrap_allowed: true,  output_type: 'wip',   input_uom: 'pcs', output_uom: 'pcs', uom_factor: 1 },
+      { code: 'FIN', name: 'Surface Finishing', description: 'Deburring, heat treatment, plating (optional stage)',
+        qc_required: false, rework_allowed: true,  scrap_allowed: true,  output_type: 'wip',   input_uom: 'pcs', output_uom: 'pcs', uom_factor: 1 },
+      { code: 'INS', name: 'Inspection', description: 'Check dimensions against the drawing',
+        qc_required: true,  rework_allowed: true,  scrap_allowed: true,  output_type: 'wip',   input_uom: 'pcs', output_uom: 'pcs', uom_factor: 1 },
+      { code: 'PCK', name: 'Packing', description: 'Count and pack',
+        qc_required: false, rework_allowed: false, scrap_allowed: false, output_type: 'final', input_uom: 'pcs', output_uom: 'pcs', uom_factor: 1 },
+    ],
+    reject_reasons: [
+      { code: 'TOL',    name: 'Out of tolerance (oversize / undersize)', kind: 'reject' },
+      { code: 'SURF',   name: 'Surface defect / burr',                   kind: 'reject' },
+      { code: 'MATL',   name: 'Material defect',                         kind: 'reject' },
+      { code: 'SETUP',  name: 'Machine set-up waste',                    kind: 'wastage' },
+      { code: 'REWORK', name: 'Re-machining needed',                     kind: 'rework' },
+    ],
+    routings: [
+      { code: 'RT-ENG-BASIC',    name: 'Machined Part',                    is_default: true,  steps: ['CUT', 'MAC', 'INS', 'PCK'] },
+      { code: 'RT-ENG-FINISHED', name: 'Machined + Finished Part',         is_default: false, steps: ['CUT', 'MAC', 'FIN', 'INS', 'PCK'] },
+    ],
+  },
 };
 
 const listTemplates = () =>

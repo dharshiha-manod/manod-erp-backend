@@ -113,6 +113,14 @@ const login = async (req, res) => {
     }
 
     const user = result.rows[0];
+
+// Inactive users cannot login
+if (String(user.status || 'active').toLowerCase() === 'inactive') {
+  return res.status(403).json({
+    success: false,
+    error: 'Your account is inactive. Please contact the administrator.'
+  });
+}
     console.log('👤 User found:', user.id);
 
     // Verify password - use encrypted_password column from Supabase

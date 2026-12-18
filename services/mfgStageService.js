@@ -244,11 +244,15 @@ const issueMaterials = async (industryId, woId, payload = {}, user) => {
     const ops = await _ops(client, woId);
     if (!ops.length) throw new Error('Work order has no stages.');
     const first = ops[0];
-    await client.query('UPDATE mfg_wo_operations SET input_qty=planned_qty, updated_at=NOW() WHERE id=$1', [first.id]);
+    // Job-linked WO: issued board INCLUDES the wastage allowance, so the first stage must receive all of it
+    const boardIn = await _jobBoardQty(client, industryId, wo, mats);
+    const firstIn = boardIn > n(first.planned_qty) ? boardIn : n(first.planned_qty);
+    await client.query('UPDATE mfg_wo_operations SET input_qty=$1, updated_at=NOW() WHERE id=$2', [r4(firstIn), first.id]);
     for (const s of await _sizeRows(client, first.id)) {
       await client.query('UPDATE mfg_wo_op_sizes SET input_qty=planned_qty WHERE id=$1', [s.id]);
     }
-    await _ledger(client, { industryId, woId, toOp: first.id, type: 'RM_START', qty: n(first.planned_qty), key: `wo:${woId}:rm_start`, note: 'Raw material issued', user });
+    await _ledger(client, { industryId, woId, toOp: first.id, type: 'RM_START', qty: firstIn, key: `wo:${woId}:rm_start`,
+      note: firstIn > n(first.planned_qty) ? `Raw material issued (incl. ${r4(firstIn - n(first.planned_qty))} wastage allowance)` : 'Raw material issued', user });
 
     await client.query(`UPDATE mfg_work_orders SET rm_issued_at=NOW(), status='in_progress', updated_at=NOW() WHERE id=$1`, [woId]);
     await _audit(client, { industryId, woId, action: 'RM_ISSUE', detail: `${mats.length} material line(s) issued`, after: mats.map(m => ({ item: m.item_name, qty: n(m.planned_qty) })), user });
@@ -279,7 +283,69 @@ const returnMaterial = async (industryId, woId, { product_id, qty } = {}, user) 
     return fetchWorkOrderDetail(industryId, woId);
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 };
+// Board line of the Job that created this WO (null when the WO has no Job)
+const _jobBoardMaterial = async (client, industryId, wo, mats) => {
+  if (!wo.job_id) return null;
+  const j = (await client.query('SELECT board_product_id FROM mfg_job_orders WHERE id::text=$1 AND industry_id=$2', [String(wo.job_id), industryId])).rows[0];
+  if (!j?.board_product_id) return null;
+  return (mats || (await client.query('SELECT * FROM mfg_wo_materials WHERE wo_id=$1', [wo.id])).rows)
+    .find(m => String(m.product_id) === String(j.board_product_id)) || null;
+};
+const _jobBoardQty = async (client, industryId, wo, mats) => {
+  const m = await _jobBoardMaterial(client, industryId, wo, mats);
+  return m ? n(m.planned_qty) : 0;
+};
 
+// Ledger may have a fixed list of movement types. RM_RETURN is new -> lift that list once (outside any transaction).
+let ledgerTypesReady = false;
+const _ensureLedgerTypes = async () => {
+  if (ledgerTypesReady) return;
+  try {
+    const cs = await pool.query(
+      `SELECT conname FROM pg_constraint WHERE conrelid='mfg_wip_ledger'::regclass AND contype='c'
+         AND pg_get_constraintdef(oid) ILIKE '%movement_type%'`);
+    for (const c of cs.rows) await pool.query(`ALTER TABLE mfg_wip_ledger DROP CONSTRAINT "${c.conname}"`);
+    ledgerTypesReady = true;
+  } catch (e) { console.error('ledger type check not updated:', e.message); }
+};
+
+// Sheets issued (incl. wastage allowance) but never used at the FIRST stage go back to store.
+// What was really spoiled must be entered as rejected / wastage with a reason (that is the wastage report).
+const returnUnused = async (industryId, woId, p = {}, user) => {
+  await _ensureLedgerTypes();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const wo = await _lockWo(client, industryId, woId);
+    _requireRunning(wo);
+    user = { ...user, name: await _userName(client, user?.id) };
+    const ops = await _ops(client, woId);
+    const first = ops[0];
+    const mat = await _jobBoardMaterial(client, industryId, wo);
+    if (!mat || !mat.product_id) throw new Error('Only the board of a Job Order can be returned this way.');
+    const pend = pendingOf(first);
+    if (first.qc_required && n(first.qc_hold_qty) > EPS) throw new Error(`Finish QC at ${first.op_name} first.`);
+    if (pend <= EPS) throw new Error(`No unused sheets are left at ${first.op_name}.`);
+    const qty = p.qty === undefined || p.qty === null || p.qty === '' ? pend : n(p.qty);
+    if (!(qty > 0)) throw new Error('Quantity must be greater than 0');
+    if (qty > pend + EPS) throw new Error(`Only ${r4(pend)} unused sheets are left at ${first.op_name}.`);
+    const left = n(mat.issued_qty) - n(mat.returned_qty);
+    if (qty > left + EPS) throw new Error(`Only ${r4(left)} can be returned to store.`);
+
+    const lid = await _ledger(client, { industryId, woId, fromOp: first.id, type: 'RM_RETURN', qty,
+      key: `wo:${woId}:rm_return:${p.idempotency_key || Date.now()}`, note: 'Unused sheets returned to store', user });
+    if (lid === null) { await client.query('ROLLBACK'); return fetchWorkOrderDetail(industryId, woId); }   // double click
+
+    await stockLocationService.adjustStockAtLocation(client, mat.product_id, mat.location_id, qty);
+    await client.query('UPDATE mfg_wo_materials SET returned_qty=returned_qty+$1 WHERE id=$2', [qty, mat.id]);
+    await client.query('UPDATE mfg_wo_operations SET input_qty=input_qty-$1, updated_at=NOW() WHERE id=$2', [qty, first.id]);
+    await _audit(client, { industryId, woId, opId: first.id, action: 'RM_RETURN', qty, detail: `${r4(qty)} unused ${mat.item_name || 'sheets'} returned to store`, user });
+    const { allDone } = await _recompute(client, wo);
+    if (allDone) await _postFinishedGoods(client, industryId, wo, user);
+    await client.query('COMMIT');
+    return fetchWorkOrderDetail(industryId, woId);
+  } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+};
 // ═════════════ TRANSFER (one movement = one ledger row) ═════════════
 const _transferForward = async (client, { industryId, wo, op, ops, qty, size, logId, qcId, user }) => {
   const next = ops.find(o => o.seq_no === op.seq_no + 1);
@@ -547,8 +613,12 @@ const _postFinishedGoods = async (client, industryId, wo, user) => {
     .reduce((a, l) => a + n(l.qty) * cumFrom(seqOf[l.from_op_id]?.seq_no || 1), 0));
 
   const mats = (await client.query('SELECT * FROM mfg_wo_materials WHERE wo_id=$1', [wo.id])).rows;
-  const totalCost = r4(mats.reduce((a, m) => a + (n(m.issued_qty) - n(m.returned_qty)) * n(m.unit_cost), 0));
-
+  const jwCost = await require('./printing/jobWorkService').total(client, industryId, wo.id);   // outsourced job-work charges
+  const wasteCredit = await require('./printing/wasteService').total(client, industryId, wo.id);   // scrap / trim recovery value
+  const matCost = mats.reduce((a, m) => a + (n(m.issued_qty) - n(m.returned_qty)) * n(m.unit_cost), 0);
+  // printing / die / pasting charges + overhead, at the rates frozen on the estimate (job-linked WOs only)
+  const pc = await require('./mfgJobService').processCharges(client, industryId, wo.id, fgQty, matCost + jwCost);
+  const totalCost = r4(Math.max(0, matCost + jwCost + pc.process + pc.overhead - wasteCredit));
   let productionId = null;
   if (fgQty > EPS) {
     const prod = (await client.query('SELECT id, name, current_stock, purchase_price_exc_tax FROM products WHERE id=$1 AND industry_id=$2 FOR UPDATE', [wo.product_id, industryId])).rows[0];
@@ -623,10 +693,16 @@ const fetchWorkOrderDetail = async (industryId, woId) => {
      WHERE mm.wo_id=$1 AND mm.industry_id=$2 ORDER BY mm.id`, [woId, industryId])).rows;
   const qc = (await pool.query('SELECT * FROM mfg_wo_qc WHERE wo_id=$1 AND industry_id=$2 ORDER BY id DESC', [woId, industryId])).rows;
   const wipCount = (await pool.query('SELECT COUNT(*) FROM mfg_wip_ledger WHERE wo_id=$1 AND industry_id=$2', [woId, industryId])).rows[0].count;
+  let jobwork = [];
+  try { jobwork = await require('./printing/jobWorkService').list(industryId, woId); } catch (e) { jobwork = []; }
+  let waste = [];
+  try { waste = await require('./printing/wasteService').list(industryId, woId); } catch (e) { waste = []; }
   return {
     ...wo,
     operations: ops.map(o => ({ ..._decorateOp(o), sizes: sizes.filter(s => s.wo_operation_id === o.id).map(s => ({ ...s, pending_qty: r4(n(s.input_qty) - n(s.completed_qty) - n(s.rejected_qty) - n(s.wastage_qty)) })) })),
     materials, qc_records: qc, ledger_entries: parseInt(wipCount),
+    jobwork, jobwork_total: r4(jobwork.reduce((a, j) => a + n(j.amount), 0)),
+    waste, waste_total: r4(waste.reduce((a, w) => a + n(w.amount), 0)), waste_kg: r4(waste.reduce((a, w) => a + n(w.kg), 0)),
     planned_cost: r4(materials.reduce((a, m) => a + n(m.planned_qty) * n(m.unit_cost), 0)),
   };
 };
@@ -715,7 +791,7 @@ const fetchEngineReports = async (industryId, from, to) => {
 };
 
 module.exports = {
-  createRoutedWorkOrder, attachRouting, issueMaterials, returnMaterial,
+  createRoutedWorkOrder, attachRouting, issueMaterials, returnMaterial, returnUnused,
   startStage, updateStage, recordQC, postFinishedGoods,
   fetchWorkOrderDetail, fetchStageLogs, fetchAudit, fetchLedger, fetchWipBoard, fetchEngineReports,
 };

@@ -38,16 +38,17 @@ const logActivity = async ({ userId = null, userName = null, module, action, det
     // can still pass industryId explicitly.
     const resolvedIndustryId = industryId ?? req?.industryId ?? getContext()?.industryId ?? null;
 
+    const resolvedUserId = userId ?? req?.user?.id ?? getContext()?.userId ?? null;
     let resolvedName = userName;
-    if (!resolvedName && userId) {
-      const { rows } = await pool.query('SELECT full_name FROM users WHERE id = $1', [userId]);
+    if (!resolvedName && resolvedUserId) {
+      const { rows } = await pool.query('SELECT full_name FROM users WHERE id = $1', [resolvedUserId]);
       resolvedName = rows[0]?.full_name || null;
     }
 
     await pool.query(
       `INSERT INTO activity_logs (user_id, user_name, module, action, detail, ip_address, industry_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [userId, resolvedName, module, action, detail, ip, resolvedIndustryId]
+      [resolvedUserId, resolvedName, module, action, detail, ip, resolvedIndustryId]
     );
   } catch (err) {
     // Never let logging break the actual request

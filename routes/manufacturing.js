@@ -20,7 +20,45 @@ const svc               = require("../services/manufacturingService");
 const send = (res, promise) =>
   promise
     .then(r  => res.json(r))
-    .catch(e => { console.error(e); res.status(400).json({ message: e.message }); });
+    .catch(e => {
+      console.error(e);
+      // a database / system failure is a 500; a normal validation message stays 400
+      const sys = typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code);
+      res.status(sys ? 500 : 400).json({ message: sys ? 'Server error: ' + e.message : e.message });
+    });
+
+// NOTE: the signed artwork-file route (/jobs/design-file/:id) lives in routes/jobDesignFile.js and is mounted
+// in server.js BEFORE this router, because this router runs behind requireIndustry (needs a login header).
+
+// ─── PERMISSION GUARD (every route below) ─────────────────────────
+//   read  (GET)                      → View Recipe  OR  Access Production  OR  Add/Edit Recipe
+//   write                            → Access Production  OR  Add/Edit Recipe
+//   approve / release / cancel job,
+//   convert estimate, post FG        → Access Production only
+// Admin / Super Admin roles always pass (handled inside requireAnyPermission).
+const { requireAnyPermission } = require("../middleware/permission");
+const P_WRITE  = [["Manufacturing", "Access Production"], ["Manufacturing", "Add Recipe"], ["Manufacturing", "Edit Recipe"]];
+const P_READ   = [["Manufacturing", "View Recipe"], ...P_WRITE];
+const P_STRICT = [["Manufacturing", "Access Production"]];
+const STRICT_PATH = /^\/(jobs\/\d+\/(decision|release|cancel)|estimates\/\d+\/convert|engine\/work-orders\/\d+\/post-fg)$/;
+router.use(authenticateToken, (req, res, next) =>
+  requireAnyPermission(req.method === "GET" ? P_READ : STRICT_PATH.test(req.path) ? P_STRICT : P_WRITE)(req, res, next));
+
+// ─── PRINTING & PACKAGING ONLY ────────────────────────────────────
+// Job Orders, Estimates, Rate card, Job work, Waste, Stage plan, WIP board.
+// Vera entha industry workspace-um indha APIs-a use panna mudiyaadhu.
+const pool = require("../config/database");
+const PRINTING_ONLY = /^\/(jobs|estimates|rate-card|engine\/(job-work|waste|op-plan-defaults|wip-board)|engine\/work-orders\/\d+\/(job-work|waste|plan))(\/|$)/;
+router.use(async (req, res, next) => {
+  if (!PRINTING_ONLY.test(req.path)) return next();
+  try {
+    const r = await pool.query("SELECT industry_type FROM industries WHERE id=$1", [req.industryId]);
+    if (r.rows[0]?.industry_type === "printing_packaging") return next();
+    return res.status(403).json({ message: "This feature is available only in a Printing & Packaging workspace." });
+  } catch (e) {
+    return res.status(500).json({ message: "Server error: " + e.message });
+  }
+});
 
 // ══════════════════════════════════════════════════════════════════
 // PRODUCTION PLANS
@@ -181,8 +219,25 @@ const _u = (req) => ({ id: req.user?.id || req.user?.userId || null });
 router.post("/engine/work-orders",                    authenticateToken, (req, res) => send(res, stage.createRoutedWorkOrder(req.industryId, req.body, _u(req))));
 router.get("/engine/work-orders/:id",                 authenticateToken, (req, res) => send(res, stage.fetchWorkOrderDetail(req.industryId, req.params.id)));
 router.post("/engine/work-orders/:id/attach-routing", authenticateToken, (req, res) => send(res, stage.attachRouting(req.industryId, req.params.id, req.body, _u(req))));
+
+// Job work (outsourced process charges) — Printing & Packaging
+const jobWork = require("../services/printing/jobWorkService");
+router.post("/engine/work-orders/:id/job-work", authenticateToken, (req, res) =>
+  send(res, jobWork.add(req.industryId, req.params.id, req.body, _u(req)).then(() => stage.fetchWorkOrderDetail(req.industryId, req.params.id))));
+router.post("/engine/job-work/:jid/received", authenticateToken, (req, res) =>
+  send(res, jobWork.markReceived(req.industryId, req.params.jid, req.body).then(woId => stage.fetchWorkOrderDetail(req.industryId, woId))));
+router.delete("/engine/job-work/:jid", authenticateToken, (req, res) =>
+  send(res, jobWork.remove(req.industryId, req.params.jid).then(woId => stage.fetchWorkOrderDetail(req.industryId, woId))));
+
+// Waste paper / trim recovery — Printing & Packaging
+const wasteSvc = require("../services/printing/wasteService");
+router.post("/engine/work-orders/:id/waste", authenticateToken, (req, res) =>
+  send(res, wasteSvc.add(req.industryId, req.params.id, req.body, _u(req)).then(() => stage.fetchWorkOrderDetail(req.industryId, req.params.id))));
+router.delete("/engine/waste/:wid", authenticateToken, (req, res) =>
+  send(res, wasteSvc.remove(req.industryId, req.params.wid).then(woId => stage.fetchWorkOrderDetail(req.industryId, woId))));
 router.post("/engine/work-orders/:id/issue-materials",authenticateToken, (req, res) => send(res, stage.issueMaterials(req.industryId, req.params.id, req.body, _u(req))));
 router.post("/engine/work-orders/:id/return-material",authenticateToken, (req, res) => send(res, stage.returnMaterial(req.industryId, req.params.id, req.body, _u(req))));
+router.post("/engine/work-orders/:id/return-unused",  authenticateToken, (req, res) => send(res, stage.returnUnused(req.industryId, req.params.id, req.body, _u(req))));
 router.post("/engine/work-orders/:id/post-fg",        authenticateToken, (req, res) => send(res, stage.postFinishedGoods(req.industryId, req.params.id, _u(req))));
 router.get("/engine/work-orders/:id/audit",           authenticateToken, (req, res) => send(res, stage.fetchAudit(req.industryId, req.params.id)));
 router.get("/engine/work-orders/:id/ledger",          authenticateToken, (req, res) => send(res, stage.fetchLedger(req.industryId, req.params.id)));
@@ -225,6 +280,25 @@ router.post("/jobs/:id/cancel",   authenticateToken, (req, res) => send(res, job
 router.post("/jobs/:id/send",     authenticateToken, (req, res) => send(res, jobs.sendForApproval(req.industryId, req.params.id, _u(req))));
 router.post("/jobs/:id/decision", authenticateToken, (req, res) => send(res, jobs.decideDesign(req.industryId, req.params.id, req.body, _u(req))));
 router.post("/jobs/:id/release",  authenticateToken, (req, res) => send(res, jobs.release(req.industryId, req.params.id, req.body, _u(req))));
+
+// Signed 10-minute link to open one artwork file (login + permission + same workspace)
+router.get("/jobs/designs/:designId/link", (req, res) => send(res, jobs.designLink(req.industryId, req.params.designId)));
+
+// ══════════════════════════════════════════════════════════════════
+// COSTING / ESTIMATE  (per-carton rate)  +  RATE CARD
+// ══════════════════════════════════════════════════════════════════
+const est = require("../services/mfgEstimateService");
+router.get("/estimates",             (req, res) => send(res, est.fetchEstimates(req.industryId)));
+router.post("/estimates/calc",       (req, res) => send(res, est.preview(req.industryId, req.body)));
+router.get("/estimates/:id",         (req, res) => send(res, est.fetchEstimate(req.industryId, req.params.id)));
+router.post("/estimates",            (req, res) => send(res, est.createEstimate(req.industryId, req.body, _u(req))));
+router.put("/estimates/:id",         (req, res) => send(res, est.updateEstimate(req.industryId, req.params.id, req.body, _u(req))));
+router.delete("/estimates/:id",      (req, res) => send(res, est.deleteEstimate(req.industryId, req.params.id)));
+router.post("/estimates/:id/status", (req, res) => send(res, est.setStatus(req.industryId, req.params.id, req.body?.status)));
+router.post("/estimates/:id/convert",(req, res) => send(res, est.convertToJob(req.industryId, req.params.id, req.body, _u(req))));
+router.get("/rate-card",             (req, res) => send(res, est.fetchRateCard(req.industryId)));
+router.post("/rate-card",            (req, res) => send(res, est.saveRate(req.industryId, req.body)));
+router.delete("/rate-card/:id",      (req, res) => send(res, est.deleteRate(req.industryId, req.params.id)));
 
 // New design version (multipart: file + notes)
 router.post("/jobs/:id/designs", authenticateToken, (req, res) => {
